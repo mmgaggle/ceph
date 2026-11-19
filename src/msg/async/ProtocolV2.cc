@@ -2860,6 +2860,10 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
   // no user outside its boundaries (simlarly to e.g. outgoing_bl).
   auto temp_stream_handlers = std::move(session_stream_handlers);
   auto temp_compression_handlers = std::move(session_compression_handlers);
+  // exproto gets these again along with the handlers: a reset of it
+  // that had to be deferred to its own thread wipes them first
+  auto temp_auth_meta = auth_meta;
+  auto temp_comp_meta = comp_meta;
   exproto->auth_meta = auth_meta;
   exproto->comp_meta = comp_meta;
 
@@ -2893,6 +2897,8 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
         reconnecting=reconnecting,
         tx_is_rev1=tx_frame_asm.get_is_rev1(),
         rx_is_rev1=rx_frame_asm.get_is_rev1(),
+        temp_auth_meta=std::move(temp_auth_meta),
+        temp_comp_meta=std::move(temp_comp_meta),
         temp_stream_handlers=std::move(temp_stream_handlers),
         temp_compression_handlers=std::move(temp_compression_handlers)
       ](ConnectedSocket &cs) mutable {
@@ -2914,6 +2920,8 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
             exproto->tx_frame_asm.set_is_rev1(tx_is_rev1);
             exproto->rx_frame_asm.set_is_rev1(rx_is_rev1);
           }
+          exproto->auth_meta = std::move(temp_auth_meta);
+          exproto->comp_meta = std::move(temp_comp_meta);
           existing->write_lock.unlock();
           if (exproto->state == NONE) {
             existing->shutdown_socket();

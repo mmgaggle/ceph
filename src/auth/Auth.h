@@ -141,6 +141,13 @@ struct AuthConnectionMeta {
   bool is_mode_secure() const {
     return con_mode == CEPH_CON_MODE_SECURE;
   }
+  bool is_mode_tls() const {
+    return con_mode == CEPH_CON_MODE_TLS;
+  }
+  /// the mode keeps what is on the wire confidential
+  bool is_mode_encrypted() const {
+    return is_mode_secure() || is_mode_tls();
+  }
 
   CryptoKey session_key;           ///< per-ticket key
 
@@ -150,6 +157,9 @@ struct AuthConnectionMeta {
       return 0;
     case CEPH_CON_MODE_SECURE:
       return 16 * 4;
+    case CEPH_CON_MODE_TLS:
+      // input keying material for the TLS 1.3 external PSK
+      return 64;
     }
     return 0;
   }

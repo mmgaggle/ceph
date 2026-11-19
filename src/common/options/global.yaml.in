@@ -1012,7 +1012,7 @@ options:
 - name: ms_mon_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-mon connections in order of preference
+  desc: Connection modes (crc, secure, tls) for intra-mon connections in order of preference
   fmt_desc: the connection mode (or permitted modes) to use between Monitors.
   default: secure crc
   see_also:
@@ -1026,7 +1026,7 @@ options:
 - name: ms_mon_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to mons
+  desc: Allowed connection modes (crc, secure, tls) for connections to mons
   fmt_desc: A list of permitted modes for clients or
     other Ceph daemons to use when connecting to Monitors.
   default: secure crc
@@ -1041,7 +1041,7 @@ options:
 - name: ms_mon_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients to Monitors in
+  desc: Connection modes (crc, secure, tls) for connections from clients to Monitors in
     order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients or non-Monitor daemons to use when
@@ -1058,7 +1058,7 @@ options:
 - name: ms_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-cluster connections in order of preference
+  desc: Connection modes (crc, secure, tls) for intra-cluster connections in order of preference
   fmt_desc: connection mode (or permitted modes) used
     for intra-cluster communication between Ceph daemons.  If multiple
     modes are listed, the modes listed first are preferred.
@@ -1066,12 +1066,13 @@ options:
   see_also:
   - ms_service_mode
   - ms_client_mode
+  - ms_tls_groups
   flags:
   - startup
 - name: ms_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to daemons
+  desc: Allowed connection modes (crc, secure, tls) for connections to daemons
   fmt_desc: a list of permitted modes for clients to use
     when connecting to the cluster.
   default: crc secure
@@ -1083,7 +1084,7 @@ options:
 - name: ms_client_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for connections from clients in order of preference
+  desc: Connection modes (crc, secure, tls) for connections from clients in order of preference
   fmt_desc: A list of connection modes, in order of
     preference, for clients to use (or allow) when talking to a Ceph
     cluster.
@@ -1091,6 +1092,64 @@ options:
   see_also:
   - ms_cluster_mode
   - ms_service_mode
+  flags:
+  - startup
+- name: ms_tls_groups
+  type: str
+  level: advanced
+  desc: Key exchange groups for the tls connection mode in order of preference
+  long_desc: A colon-separated list of TLS 1.3 key exchange groups, as OpenSSL
+    names them.  Groups that the local OpenSSL does not know or does not allow
+    are skipped, so the hybrid post-quantum group can be listed first
+    everywhere and takes effect where OpenSSL 3.5 or later is installed.  Two
+    peers need at least one group in common to connect in tls mode.  To insist
+    on a post-quantum key exchange, list only hybrid groups.
+  default: X25519MLKEM768:X25519:P-256
+  see_also:
+  - ms_cluster_mode
+  - ms_service_mode
+  - ms_client_mode
+  flags:
+  - startup
+- name: ms_tls_rekey_bytes
+  type: uint
+  level: advanced
+  desc: Bytes a tls mode connection sends before it changes its transmit key
+  long_desc: A key of the tls connection mode is good for about 388 GB
+    (RFC 8446 section 5.5).  Once a connection has sent this many bytes, it
+    sends a TLS KeyUpdate and goes on with the next generation of its key.
+    Each direction of a connection counts on its own.  Kernels before 6.14
+    cannot change the key of a socket; there the connection is dropped at this
+    point instead and comes back with new keys.  0 never changes the key.
+  default: 68719476736
+  see_also:
+  - ms_cluster_mode
+  - ms_tls_reconnect_rekey
+  flags:
+  - runtime
+- name: ms_tls_reconnect_rekey
+  type: bool
+  level: advanced
+  desc: Use the tls connection mode on kernels that cannot change the key of a socket
+  long_desc: Kernels before 6.14 cannot give a kTLS socket a new key.  By default
+    a host with such a kernel does not offer the tls connection mode.  With this
+    option it does, and a connection that has used up ms_tls_rekey_bytes is
+    dropped and established again with new keys.  Sessions resume as after any
+    connection fault.  ms_tls_rekey_bytes must then be far larger than what a
+    connection has in flight, or the messages sent again after the reconnect use
+    the new key up in turn.
+  default: false
+  see_also:
+  - ms_tls_rekey_bytes
+  flags:
+  - startup
+- name: ms_tls_inject_no_rekey
+  type: bool
+  level: dev
+  desc: Treat the kernel as unable to change the key of a kTLS socket
+  default: false
+  see_also:
+  - ms_tls_reconnect_rekey
   flags:
   - startup
 - name: ms_osd_compress_mode

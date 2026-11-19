@@ -47,6 +47,10 @@ class ConnectedSocketImpl {
   virtual void close() = 0;
   virtual int fd() const = 0;
   virtual void set_priority(int sd, int prio, int domain) = 0;
+  /// fd() is a kernel TCP socket that kTLS can be attached to
+  virtual bool is_kernel_tcp() const {
+    return false;
+  }
 };
 
 class ConnectedSocket;
@@ -142,6 +146,10 @@ class ConnectedSocket {
     _csi->set_priority(sd, prio, domain);
   }
 
+  bool is_kernel_tcp() const {
+    return _csi->is_kernel_tcp();
+  }
+
   explicit operator bool() const {
     return _csi.get();
   }
@@ -224,6 +232,8 @@ enum {
 
   l_msgr_recv_encrypted_bytes,
   l_msgr_send_encrypted_bytes,
+  l_msgr_tls_connections,
+  l_msgr_tls_key_updates,
 
   l_msgr_last,
 };
@@ -283,6 +293,8 @@ class Worker {
 
     plb.add_u64_counter(l_msgr_recv_encrypted_bytes, "msgr_recv_encrypted_bytes", "Network received encrypted bytes", NULL, 0, unit_t(UNIT_BYTES));
     plb.add_u64_counter(l_msgr_send_encrypted_bytes, "msgr_send_encrypted_bytes", "Network sent encrypted bytes", NULL, 0, unit_t(UNIT_BYTES));
+    plb.add_u64_counter(l_msgr_tls_connections, "msgr_tls_connections", "Connections established in tls mode");
+    plb.add_u64_counter(l_msgr_tls_key_updates, "msgr_tls_key_updates", "Key updates of tls mode connections, either direction");
 
     perf_logger = plb.create_perf_counters();
     cct->get_perfcounters_collection()->add(perf_logger);

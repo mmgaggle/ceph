@@ -19,6 +19,8 @@
 #define CEPH_ASYNCMESSENGER_H
 
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -34,6 +36,7 @@
 #include "msg/DispatchQueue.h"
 #include "AsyncConnection.h"
 #include "Event.h"
+#include "tls_onwire.h"
 
 #include "include/ceph_assert.h"
 #include "common/admin_socket.h"
@@ -295,6 +298,10 @@ private:
   /// lock to protect the global_seq
   ceph::spinlock global_seq_lock;
 
+  /// TLS configuration for the tls connection mode, made on first use
+  std::once_flag tls_context_once;
+  std::unique_ptr<ceph::tls::onwire::Context> tls_context;
+
   /**
    * hash map of addresses to Asyncconnection
    *
@@ -406,6 +413,13 @@ public:
    * @return a global sequence ID that nobody else has seen.
    */
   __u32 get_global_seq(__u32 old=0);
+
+  /**
+   * The TLS configuration that connections in tls mode share.
+   *
+   * @return nullptr if TLS cannot be set up here; the reason is logged.
+   */
+  const ceph::tls::onwire::Context* get_tls_context();
 
   /**
    * Get the protocol version we support for the given peer type: either

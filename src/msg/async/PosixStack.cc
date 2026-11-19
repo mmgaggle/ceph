@@ -210,6 +210,9 @@ class PosixConnectedSocketImpl final : public ConnectedSocketImpl {
   void set_priority(int sd, int prio, int domain) override {
     handler.set_priority(sd, prio, domain);
   }
+  bool is_kernel_tcp() const override {
+    return true;
+  }
   int fd() const override {
     return _fd;
   }

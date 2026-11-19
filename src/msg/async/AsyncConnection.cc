@@ -305,6 +305,8 @@ ssize_t AsyncConnection::read_bulk(char *buf, unsigned len)
       nread = 0;
     } else if (nread == -EINTR) {
       goto again;
+    } else if (nread == -EIO && protocol->handle_socket_control() == 0) {
+      goto again;
     } else {
       ldout(async_msgr->cct, 1) << __func__ << " reading from fd=" << cs.fd()
                           << " : "<< nread << " " << strerror(nread) << dendl;

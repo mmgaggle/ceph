@@ -10,6 +10,7 @@
 #include "compression_meta.h"
 #include "compression_onwire.h"
 #include "frames_v2.h"
+#include "tls_onwire.h"
 
 #include <deque>
 
@@ -21,6 +22,7 @@ private:
     BANNER_CONNECTING,
     HELLO_CONNECTING,
     AUTH_CONNECTING,
+    AUTH_CONNECTING_TLS,
     AUTH_CONNECTING_SIGN,
     COMPRESSION_CONNECTING,
     SESSION_CONNECTING,
@@ -30,6 +32,7 @@ private:
     HELLO_ACCEPTING,
     AUTH_ACCEPTING,
     AUTH_ACCEPTING_MORE,
+    AUTH_ACCEPTING_TLS,
     AUTH_ACCEPTING_SIGN,
     COMPRESSION_ACCEPTING,
     SESSION_ACCEPTING,
@@ -50,6 +53,7 @@ private:
                                       "BANNER_CONNECTING",
                                       "HELLO_CONNECTING",
                                       "AUTH_CONNECTING",
+                                      "AUTH_CONNECTING_TLS",
                                       "AUTH_CONNECTING_SIGN",
                                       "COMPRESSION_CONNECTING",
                                       "SESSION_CONNECTING",
@@ -59,6 +63,7 @@ private:
                                       "HELLO_ACCEPTING",
                                       "AUTH_ACCEPTING",
                                       "AUTH_ACCEPTING_MORE",
+                                      "AUTH_ACCEPTING_TLS",
                                       "AUTH_ACCEPTING_SIGN",
                                       "COMPRESSION_ACCEPTING",
                                       "SESSION_ACCEPTING",
@@ -77,6 +82,39 @@ private:
   // TODO: move into auth_meta?
   ceph::crypto::onwire::rxtx_t session_stream_handlers;
   ceph::compression::onwire::rxtx_t session_compression_handlers;
+
+  // tls mode.  The handshake exists from auth done until the kernel
+  // takes over record protection.
+  std::unique_ptr<ceph::tls::onwire::Handshake> tls_handshake;
+  std::string tls_record;  // the handshake record being read
+
+  // What is left to do in user space once the kernel protects the
+  // records: change keys before they wear out.  This state belongs to
+  // the socket.  A connection that takes over another one's socket
+  // takes it along.
+  struct tls_state_t {
+    std::string group;      // key exchange group of the handshake
+    std::string tx_secret;  // application traffic secrets, the source
+    std::string rx_secret;  //   of the next generation of keys
+    uint64_t tx_bytes = 0;  // sent under the current transmit key
+    uint64_t rekey_bytes = 0;  // change it after this many; 0 for never
+    bool tx_rekey_requested = false;  // the peer asked for a new one
+    bool can_rekey = true;  // false: reconnect instead (old kernels)
+    uint64_t tx_rekeys = 0;
+    uint64_t rx_rekeys = 0;
+
+    bool tx_rekey_due() const {
+      return tx_rekey_requested ||
+             (rekey_bytes > 0 && tx_bytes >= rekey_bytes);
+    }
+    ~tls_state_t();
+  };
+  std::unique_ptr<tls_state_t> tls;
+
+  // the kernel is encrypting this connection
+  bool is_tls() const {
+    return tls != nullptr;
+  }
   
 private:
   entity_name_t peer_name;
@@ -177,6 +215,12 @@ private:
 
   CONTINUATION_DECL(ProtocolV2, read_frame);
   CONTINUATION_DECL(ProtocolV2, finish_auth);
+  CONTINUATION_DECL(ProtocolV2, finish_client_auth);
+  CONTINUATION_DECL(ProtocolV2, start_tls_handshake);
+  CONTINUATION_DECL(ProtocolV2, read_tls_record);
+  CONTINUATION_DECL(ProtocolV2, finish_client_tls_handshake);
+  READ_BPTR_HANDLER_CONTINUATION_DECL(ProtocolV2, handle_tls_record_header);
+  READ_BPTR_HANDLER_CONTINUATION_DECL(ProtocolV2, handle_tls_record_payload);
   READ_BPTR_HANDLER_CONTINUATION_DECL(ProtocolV2, handle_read_frame_preamble_main);
   READ_BPTR_HANDLER_CONTINUATION_DECL(ProtocolV2, handle_read_frame_segment);
   READ_BPTR_HANDLER_CONTINUATION_DECL(ProtocolV2, handle_read_frame_epilogue_main);
@@ -189,6 +233,20 @@ private:
   Ct<ProtocolV2> *finish_auth();
   Ct<ProtocolV2> *finish_client_auth();
   Ct<ProtocolV2> *finish_server_auth();
+
+  bool tls_mode_available();
+  bool tls_can_rekey();
+  void filter_con_modes(std::vector<uint32_t>& modes);
+  Ct<ProtocolV2> *start_tls_handshake();
+  Ct<ProtocolV2> *read_tls_record();
+  Ct<ProtocolV2> *handle_tls_record_header(rx_buffer_t &&buffer, int r);
+  Ct<ProtocolV2> *handle_tls_record_payload(rx_buffer_t &&buffer, int r);
+  Ct<ProtocolV2> *tls_handshake_step(std::string_view in);
+  int tls_enable_ktls(bool rx, bool tx);
+  void tls_established();
+  int tls_rekey_tx();
+  Ct<ProtocolV2> *finish_client_tls_handshake();
+  Ct<ProtocolV2> *finish_server_tls_handshake();
   Ct<ProtocolV2> *handle_read_frame_preamble_main(rx_buffer_t &&buffer, int r);
   Ct<ProtocolV2> *read_frame_segment();
   Ct<ProtocolV2> *handle_read_frame_segment(rx_buffer_t &&rx_buffer, int r);
@@ -230,6 +288,7 @@ public:
   virtual bool sent_queue_empty() const override;
   virtual void write_event() override;
   virtual bool is_queued() override;
+  virtual int handle_socket_control() override;
   virtual bool is_stalled(ceph::coarse_mono_time now,
                           ceph::timespan limit) override;
 

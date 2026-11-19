@@ -134,6 +134,12 @@ public:
   virtual void read_event() = 0;
   virtual void write_event() = 0;
   virtual bool is_queued() = 0;
+  // Reading the socket failed with EIO, which is what a kernel TLS
+  // socket says when the next record is not data.  Deal with that
+  // record.  Returns 0 if reading can go on, or a negative errno.
+  virtual int handle_socket_control() {
+    return -EIO;
+  }
 
   virtual bool sent_queue_empty() const = 0;
   // true if messages are awaiting acknowledgement and none has been

@@ -209,6 +209,16 @@ public:
     return m_is_rev1;
   }
 
+  // Whether crc mode frames carry and check segment crcs.  Both peers
+  // must change it at the same frame boundary.
+  void set_with_data_crc(bool with_data_crc) {
+    m_with_data_crc = with_data_crc;
+  }
+
+  bool get_with_data_crc() const {
+    return m_with_data_crc;
+  }
+
   size_t get_num_segments() const {
     ceph_assert(!m_descs.empty());
     return m_descs.size();

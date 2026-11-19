@@ -1062,6 +1062,23 @@ void AsyncMessenger::mark_down_addrs(const entity_addrvec_t& addrs)
   }
 }
 
+const ceph::tls::onwire::Context* AsyncMessenger::get_tls_context()
+{
+  std::call_once(tls_context_once, [this] {
+    std::string err;
+    tls_context = ceph::tls::onwire::Context::create(
+      cct->_conf.get_val<std::string>("ms_tls_groups"), &err);
+    if (tls_context) {
+      ldout(cct, 1) << "tls mode key exchange groups: "
+                    << tls_context->get_groups() << dendl;
+    } else {
+      lderr(cct) << "cannot set up TLS for the tls connection mode: " << err
+                 << dendl;
+    }
+  });
+  return tls_context.get();
+}
+
 __u32 AsyncMessenger::get_global_seq(__u32 old_global_seq)
 {
   __u32 ret;

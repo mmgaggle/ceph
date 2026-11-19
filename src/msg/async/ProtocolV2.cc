@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <type_traits>
 
 #include "ProtocolV2.h"
@@ -254,6 +255,10 @@ void ProtocolV2::reset_security() {
   auth_meta.reset(new AuthConnectionMeta);
   session_stream_handlers.rx.reset(nullptr);
   session_stream_handlers.tx.reset(nullptr);
+  // the kernel's TLS state goes away with the socket
+  tls_handshake.reset();
+  tls_record.clear();
+  tls.reset();
   pre_auth.rxbuf.clear();
   pre_auth.txbuf.clear();
 }
@@ -579,7 +584,7 @@ ssize_t ProtocolV2::write_message(const MessageRef& m, bool more) {
   } else {
     const auto sent_bytes = total_send_size - connection->outgoing_bl.length();
     connection->logger->inc(l_msgr_send_bytes, sent_bytes);
-    if (session_stream_handlers.tx) {
+    if (session_stream_handlers.tx || is_tls()) {
       connection->logger->inc(l_msgr_send_encrypted_bytes, sent_bytes);
     }
     ldout(cct, 10) << __func__ << " sending " << m
@@ -608,6 +613,9 @@ bool ProtocolV2::append_frame(F& frame) {
 
   ldout(cct, 25) << __func__ << " assembled frame " << bl.length()
                  << " bytes " << tx_frame_asm << dendl;
+  if (tls) {
+    tls->tx_bytes += bl.length();
+  }
   connection->outgoing_bl.claim_append(bl);
   return true;
 }
@@ -677,6 +685,15 @@ void ProtocolV2::write_event() {
       if (connection->is_queued()) {
 	if (r = connection->_try_send(); r!= 0) {
 	  // either fails to send or not all queued buffer is sent
+	  break;
+	}
+      }
+
+      // Nothing of ours is waiting in user space here, so the kernel
+      // has every byte produced so far: the place for a key update,
+      // which goes between two records.
+      if (tls && tls->tx_rekey_due()) {
+	if (r = tls_rekey_tx(); r < 0) {
 	  break;
 	}
       }
@@ -800,15 +817,23 @@ void ProtocolV2::dump(Formatter *f) {
   f->dump_unsigned("connect_seq", connect_seq);
   f->dump_unsigned("peer_global_seq", peer_global_seq);
 
+  // in tls mode the kernel encrypts, below the frames
+  const std::string_view plain = is_tls() ? "TLS_AES_256_GCM_SHA384" : "PLAIN";
   f->open_object_section("crypto");
   f->dump_string(
       "rx", session_stream_handlers.rx
                 ? session_stream_handlers.rx->cipher_name()
-                : "PLAIN");
+                : plain);
   f->dump_string(
       "tx", session_stream_handlers.tx
                 ? session_stream_handlers.tx->cipher_name()
-                : "PLAIN");
+                : plain);
+  if (is_tls()) {
+    f->dump_string("tls_group", tls->group);
+    f->dump_string("tls_offload", "ktls");
+    f->dump_unsigned("tls_tx_key_updates", tls->tx_rekeys);
+    f->dump_unsigned("tls_rx_key_updates", tls->rx_rekeys);
+  }
   f->close_section();  // crypto
 
   f->open_object_section("compression");
@@ -873,6 +898,9 @@ CtPtr ProtocolV2::write(std::string_view desc,
 CtPtr ProtocolV2::write(std::string_view desc,
                         CONTINUATION_TYPE<ProtocolV2> &next,
                         ceph::bufferlist &buffer) {
+  if (tls) {
+    tls->tx_bytes += buffer.length();
+  }
   if (unlikely(pre_auth.enabled)) {
     pre_auth.txbuf.append(buffer);
     ceph_assert(!cct->_conf->ms_die_on_bug ||
@@ -1026,6 +1054,10 @@ CtPtr ProtocolV2::_handle_peer_banner_payload(rx_buffer_t &&buffer, int r) {
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
   tx_frame_asm.set_is_rev1(is_rev1);
   rx_frame_asm.set_is_rev1(is_rev1);
+  // tls mode turns segment crcs off once it is established; every
+  // connection attempt starts out with them as configured
+  tx_frame_asm.set_with_data_crc(cct->_conf->ms_crc_data);
+  rx_frame_asm.set_with_data_crc(cct->_conf->ms_crc_data);
 
   if (state == BANNER_CONNECTING) {
     state = HELLO_CONNECTING;
@@ -1370,6 +1402,10 @@ CtPtr ProtocolV2::ready() {
 
   connection->maybe_start_delay_thread();
 
+  // the negotiated mode and what the socket does must agree, also on
+  // a connection that took its socket over from another one
+  ceph_assert(auth_meta->is_mode_tls() == is_tls());
+
   state = READY;
   ldout(cct, 1) << __func__ << " entity=" << peer_name << " client_cookie="
                 << std::hex << client_cookie << " server_cookie="
@@ -1561,7 +1597,7 @@ CtPtr ProtocolV2::handle_message() {
   connection->logger->inc(l_msgr_recv_messages);
   connection->logger->inc(l_msgr_recv_bytes,
                           rx_frame_asm.get_frame_onwire_len());
-  if (session_stream_handlers.rx) {
+  if (session_stream_handlers.rx || is_tls()) {
     connection->logger->inc(l_msgr_recv_encrypted_bytes,
                             rx_frame_asm.get_frame_onwire_len());
   }
@@ -1812,6 +1848,15 @@ CtPtr ProtocolV2::send_auth_request(std::vector<uint32_t> &allowed_methods) {
     connection->dispatch_queue->queue_reset(connection);
     return nullptr;
   }
+  const bool had_modes = !preferred_modes.empty();
+  filter_con_modes(preferred_modes);
+  if (had_modes && preferred_modes.empty()) {
+    lderr(cct) << __func__ << " tls is the only connection mode configured,"
+               << " and it is not available here: the kernel's tls module is"
+               << " not loaded, or the kernel cannot change the key of a kTLS"
+               << " socket (see ms_tls_reconnect_rekey)" << dendl;
+    return _fault();
+  }
 
   INTERCEPT(9);
 
@@ -1917,6 +1962,11 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
     return _fault();
   }
   auth_meta->con_mode = auth_done.con_mode();
+  if (auth_meta->is_mode_tls()) {
+    // the TLS handshake comes first; the signatures follow inside it
+    state = AUTH_CONNECTING_TLS;
+    return start_tls_handshake();
+  }
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
   session_stream_handlers = ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, *auth_meta, /*new_nonce_format=*/is_rev1, /*crossed=*/false);
@@ -1933,6 +1983,10 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
 
 CtPtr ProtocolV2::finish_client_auth() {
   ldout(cct, 20) << __func__ << dendl;
+  if (state != AUTH_CONNECTING_SIGN) {
+    // tls mode gets here from a write, which may have faulted
+    return nullptr;
+  }
   if (HAVE_MSGR2_FEATURE(peer_supported_features, COMPRESSION)) {
     return send_compression_request();
   }
@@ -2224,7 +2278,8 @@ CtPtr ProtocolV2::send_compression_request() {
   const entity_type_t peer_type = connection->get_peer_type();
   comp_meta.con_mode =
     static_cast<Compressor::CompressionMode>(
-      messenger->comp_registry.get_mode(peer_type, auth_meta->is_mode_secure()));
+      messenger->comp_registry.get_mode(peer_type,
+                                        auth_meta->is_mode_encrypted()));
   const auto preferred_methods = messenger->comp_registry.get_methods(peer_type);
   auto comp_req_frame = CompressionRequestFrame::Encode(comp_meta.is_compress(), preferred_methods);
 
@@ -2287,9 +2342,11 @@ CtPtr ProtocolV2::handle_auth_request(ceph::bufferlist &payload) {
                  << ", payload_len=" << request.auth_payload().length() << ")"
                  << dendl;
   auth_meta->auth_method = request.method();
+  std::vector<uint32_t> preferred_modes = request.preferred_modes();
+  filter_con_modes(preferred_modes);
   auth_meta->con_mode = messenger->auth_server->pick_con_mode(
     connection->get_peer_type(), auth_meta->auth_method,
-    request.preferred_modes());
+    preferred_modes);
   if (auth_meta->con_mode == CEPH_CON_MODE_UNKNOWN) {
     return _auth_bad_method(-EOPNOTSUPP);
   }
@@ -2305,6 +2362,7 @@ CtPtr ProtocolV2::_auth_bad_method(int r)
     connection->get_peer_type(), &allowed_methods);
   messenger->auth_server->get_supported_con_modes(
     connection->get_peer_type(), auth_meta->auth_method, &allowed_modes);
+  filter_con_modes(allowed_modes);
   ldout(cct, 1) << __func__ << " auth_method " << auth_meta->auth_method
 		<< " r " << cpp_strerror(r)
 		<< ", allowed_methods " << allowed_methods
@@ -2337,11 +2395,15 @@ CtPtr ProtocolV2::_handle_auth_request(ceph::bufferlist& auth_payload, bool more
   }
   if (r == 1) {
     INTERCEPT(10);
-    state = AUTH_ACCEPTING_SIGN;
-
     auto auth_done = AuthDoneFrame::Encode(connection->peer_global_id,
                                            auth_meta->con_mode,
                                            reply);
+    if (auth_meta->is_mode_tls()) {
+      // the TLS handshake comes first; the signatures follow inside it
+      state = AUTH_ACCEPTING_TLS;
+      return WRITE(auth_done, "auth done", start_tls_handshake);
+    }
+    state = AUTH_ACCEPTING_SIGN;
     return WRITE(auth_done, "auth done", finish_auth);
   } else if (r == 0) {
     state = AUTH_ACCEPTING_MORE;
@@ -2421,10 +2483,432 @@ CtPtr ProtocolV2::handle_auth_signature(ceph::bufferlist &payload)
     return finish_server_auth();
   } else if (state == AUTH_CONNECTING_SIGN) {
     // this happened at client side
+    if (is_tls()) {
+      // In tls mode the client held its signature back until now: see
+      // finish_client_tls_handshake().
+      const auto sig = auth_meta->session_key.empty() ? sha256_digest_t() :
+        auth_meta->session_key.hmac_sha256(cct, pre_auth.rxbuf);
+      auto sig_frame = AuthSignatureFrame::Encode(sig);
+      pre_auth.rxbuf.clear();
+      return WRITE(sig_frame, "auth signature", finish_client_auth);
+    }
     return finish_client_auth();
   } else {
     ceph_abort("state corruption");
   }
+}
+
+/*
+ * tls mode
+ *
+ * The auth exchange leaves both ends with a secret for this connection.
+ * A TLS 1.3 handshake keyed by it, always with a fresh key exchange,
+ * follows auth done on the bare socket.  Then the kernel takes over
+ * record protection (kTLS) and the connection goes on with the auth
+ * signatures and everything after, as crc mode frames without segment
+ * crcs: TLS authenticates every byte.
+ *
+ *   client                                   server
+ *                    <- auth done
+ *   ClientHello      ->
+ *                    <- ServerHello .. Finished
+ *   [rx to kernel]
+ *   Finished         ->
+ *   [tx to kernel]                           [rx and tx to kernel]
+ *                    <- auth signature
+ *   auth signature   ->
+ *
+ * The kernel takes over at its own read position in the stream, so a
+ * byte that we read ahead of it is a byte it never decrypts.  Hence the
+ * order above.  Nothing follows the client's Finished until the server
+ * has answered it, and nothing follows the server's handshake flight
+ * until the client's Finished has arrived, so neither end can find
+ * encrypted data in its read-ahead buffer.  The client lets the kernel
+ * decrypt before it sends Finished, as the answer may come at once.
+ *
+ * The signatures cover the handshake bytes along with everything else
+ * that went over the wire in the clear.
+ */
+
+// Can the kernel give a socket the next generation of a key?
+bool ProtocolV2::tls_can_rekey()
+{
+  return ceph::tls::onwire::ktls_rekey_available() &&
+         !cct->_conf.get_val<bool>("ms_tls_inject_no_rekey");
+}
+
+bool ProtocolV2::tls_mode_available()
+{
+  // A key wears out (see "Key updates" below).  Where the kernel cannot
+  // replace it, the mode is only used if the operator accepts that
+  // connections are dropped and established again instead.
+  return connection->cs.is_kernel_tcp() &&
+         ceph::tls::onwire::ktls_available() &&
+         (tls_can_rekey() ||
+          cct->_conf.get_val<bool>("ms_tls_reconnect_rekey")) &&
+         messenger->get_tls_context() != nullptr;
+}
+
+// Drop tls from a list of connection modes if it cannot run on this
+// connection.  The peers then agree on the next mode they share.
+void ProtocolV2::filter_con_modes(std::vector<uint32_t>& modes)
+{
+  const uint32_t tls = CEPH_CON_MODE_TLS;
+  if (std::find(modes.begin(), modes.end(), tls) != modes.end() &&
+      !tls_mode_available()) {
+    ldout(cct, 10) << __func__ << " tls mode is not available here" << dendl;
+    std::erase(modes, tls);
+  }
+}
+
+CtPtr ProtocolV2::start_tls_handshake()
+{
+  using ceph::tls::onwire::Handshake;
+  Handshake::role_t role;
+  if (state == AUTH_CONNECTING_TLS) {
+    role = Handshake::role_t::CLIENT;
+  } else if (state == AUTH_ACCEPTING_TLS) {
+    role = Handshake::role_t::SERVER;
+  } else {
+    // faulted while auth done was on its way out
+    return nullptr;
+  }
+  ldout(cct, 20) << __func__ << dendl;
+
+  if (!tls_mode_available()) {
+    // only a peer that picks a mode we did not offer gets us here
+    lderr(cct) << __func__ << " peer chose tls mode, which is not available"
+               << " here" << dendl;
+    return _fault();
+  }
+  std::string psk = ceph::tls::onwire::derive_psk(auth_meta->connection_secret);
+  if (psk.empty()) {
+    lderr(cct) << __func__ << " auth left no connection secret to key tls"
+               << " mode with" << dendl;
+    return _fault();
+  }
+  tls_handshake = std::make_unique<Handshake>(
+    *messenger->get_tls_context(), role, std::move(psk));
+  if (role == Handshake::role_t::CLIENT) {
+    return tls_handshake_step({});
+  }
+  return read_tls_record();
+}
+
+// The handshake is read one record at a time, and never a byte more.
+CtPtr ProtocolV2::read_tls_record()
+{
+  if (state != AUTH_CONNECTING_TLS && state != AUTH_ACCEPTING_TLS) {
+    // faulted while our handshake flight was on its way out
+    return nullptr;
+  }
+  return READ(ceph::tls::onwire::RECORD_HEADER_LEN, handle_tls_record_header);
+}
+
+CtPtr ProtocolV2::handle_tls_record_header(rx_buffer_t &&buffer, int r)
+{
+  if (r < 0) {
+    ldout(cct, 1) << __func__ << " read tls record header failed r=" << r
+                  << " (" << cpp_strerror(r) << ")" << dendl;
+    return _fault();
+  }
+  const int len = ceph::tls::onwire::get_record_payload_len(
+    reinterpret_cast<const unsigned char*>(buffer->c_str()));
+  if (len < 0) {
+    ldout(cct, 1) << __func__ << " peer did not send a tls record" << dendl;
+    return _fault();
+  }
+  tls_record.assign(buffer->c_str(), buffer->length());
+  return READ(len, handle_tls_record_payload);
+}
+
+CtPtr ProtocolV2::handle_tls_record_payload(rx_buffer_t &&buffer, int r)
+{
+  if (r < 0) {
+    ldout(cct, 1) << __func__ << " read tls record failed r=" << r
+                  << " (" << cpp_strerror(r) << ")" << dendl;
+    return _fault();
+  }
+  tls_record.append(buffer->c_str(), buffer->length());
+  return tls_handshake_step(tls_record);
+}
+
+CtPtr ProtocolV2::tls_handshake_step(std::string_view in)
+{
+  ceph_assert(tls_handshake);
+  std::string out;
+  const int r = tls_handshake->step(in, &out);
+  tls_record.clear();  // `in` may have been this
+  if (r < 0) {
+    ldout(cct, 1) << __func__ << " " << tls_handshake->get_error() << dendl;
+    return _fault();
+  }
+  ceph::bufferlist bl;
+  bl.append(out);
+  if (r == 0) {
+    if (bl.length() == 0) {
+      return read_tls_record();
+    }
+    return WRITE(bl, "tls handshake", read_tls_record);
+  }
+
+  ldout(cct, 10) << __func__ << " tls handshake done, key exchange group "
+                 << tls_handshake->get_group_name() << dendl;
+  if (state == AUTH_CONNECTING_TLS) {
+    // `bl` is our Finished
+    if (tls_enable_ktls(true, false) < 0) {
+      return _fault();
+    }
+    return WRITE(bl, "tls finished", finish_client_tls_handshake);
+  }
+  if (bl.length() > 0) {
+    // it would come after the point where the kernel takes over
+    lderr(cct) << __func__ << " tls handshake has " << bl.length()
+               << " bytes to send after the client's Finished" << dendl;
+    return _fault();
+  }
+  return finish_server_tls_handshake();
+}
+
+int ProtocolV2::tls_enable_ktls(bool rx, bool tx)
+{
+  ceph_assert(tls_handshake && tls_handshake->is_done());
+  const int fd = connection->cs.fd();
+  if (rx) {
+    if (connection->recv_start != connection->recv_end) {
+      lderr(cct) << __func__ << " peer sent "
+                 << connection->recv_end - connection->recv_start
+                 << " bytes on the heels of its tls handshake" << dendl;
+      return -EPROTO;
+    }
+    const int r = ceph::tls::onwire::ktls_set_rx(
+      fd, tls_handshake->get_rx_keys());
+    if (r < 0) {
+      // ENOTCONN: the peer closed or reset the connection in the
+      // meantime, which is a fault like any other
+      if (r == -ENOTCONN) {
+        ldout(cct, 1) << __func__ << " cannot hand receive to kTLS: "
+                      << cpp_strerror(r) << dendl;
+      } else {
+        lderr(cct) << __func__ << " cannot hand receive to kTLS: "
+                   << cpp_strerror(r) << dendl;
+      }
+      return r;
+    }
+  }
+  if (tx) {
+    const int r = ceph::tls::onwire::ktls_set_tx(
+      fd, tls_handshake->get_tx_keys());
+    if (r < 0) {
+      if (r == -ENOTCONN) {
+        ldout(cct, 1) << __func__ << " cannot hand transmit to kTLS: "
+                      << cpp_strerror(r) << dendl;
+      } else {
+        lderr(cct) << __func__ << " cannot hand transmit to kTLS: "
+                   << cpp_strerror(r) << dendl;
+      }
+      return r;
+    }
+  }
+  return 0;
+}
+
+ProtocolV2::tls_state_t::~tls_state_t()
+{
+  ::ceph::crypto::zeroize_for_security(tx_secret.data(), tx_secret.size());
+  ::ceph::crypto::zeroize_for_security(rx_secret.data(), rx_secret.size());
+}
+
+void ProtocolV2::tls_established()
+{
+  tls = std::make_unique<tls_state_t>();
+  tls->group = tls_handshake->get_group_name();
+  tls->tx_secret = tls_handshake->get_tx_secret();
+  tls->rx_secret = tls_handshake->get_rx_secret();
+  tls->rekey_bytes = cct->_conf.get_val<uint64_t>("ms_tls_rekey_bytes");
+  tls->can_rekey = tls_can_rekey();
+  tls_handshake.reset();
+  // both ends are at the same frame boundary here: the auth signatures
+  // are the first frames without segment crcs
+  tx_frame_asm.set_with_data_crc(false);
+  rx_frame_asm.set_with_data_crc(false);
+  connection->logger->inc(l_msgr_tls_connections);
+  ldout(cct, 5) << __func__ << " kTLS on, key exchange group " << tls->group
+                << dendl;
+}
+
+/*
+ * Key updates
+ *
+ * A key is good for a limited amount of data (RFC 8446 5.5), and a
+ * connection between two daemons can carry more than that in minutes.
+ * Each end changes the key it transmits with after ms_tls_rekey_bytes:
+ * it sends a KeyUpdate message, the last record under the old key, and
+ * hands the kernel the next generation.  The peer's kernel stops at the
+ * KeyUpdate; its read fails with EIO, which brings it to
+ * handle_socket_control(), where it takes the message off the socket
+ * and follows suit for its receive key.  The two directions of a
+ * connection change keys independently.
+ *
+ * Kernels before 6.14 cannot change the key of a socket.  There the
+ * mode is only offered with ms_tls_reconnect_rekey, and a connection
+ * that has used up its key is dropped instead: the fault handling that
+ * every connection has brings the session back on a new one, with new
+ * keys.
+ */
+
+// Change the key we transmit with.  The caller made sure that we have
+// nothing queued in user space: every byte so far is with the kernel,
+// and under the old key.
+int ProtocolV2::tls_rekey_tx()
+{
+  if (!tls->can_rekey) {
+    // Drop the connection and come back with new keys.  Whatever the
+    // peer has not acknowledged is sent again then, so wait for a
+    // moment when that is nothing, unless the key is long overdue.
+    if (!sent.empty() && !tls->tx_rekey_requested &&
+        tls->tx_bytes < 4 * tls->rekey_bytes) {
+      return 0;
+    }
+    ldout(cct, 1) << __func__ << " key used up after " << tls->tx_bytes
+                  << " bytes and this kernel cannot change it: dropping the"
+                  << " connection to get new keys" << dendl;
+    connection->logger->inc(l_msgr_tls_key_updates);
+    return -EKEYEXPIRED;
+  }
+  const int fd = connection->cs.fd();
+  int r = ceph::tls::onwire::ktls_send_key_update(fd, false);
+  if (r == -EAGAIN) {
+    // no room in the socket.  The next write event tries again.
+    return 0;
+  }
+  if (r < 0) {
+    ldout(cct, 1) << __func__ << " cannot send tls key update: "
+                  << cpp_strerror(r) << dendl;
+    return r;
+  }
+  std::string next = ceph::tls::onwire::next_traffic_secret(tls->tx_secret);
+  ceph::tls::onwire::traffic_keys_t keys;
+  if (next.empty() || !ceph::tls::onwire::derive_traffic_keys(next, &keys)) {
+    lderr(cct) << __func__ << " cannot derive the next tls transmit key"
+               << dendl;
+    return -EIO;
+  }
+  r = ceph::tls::onwire::ktls_set_tx(fd, keys);
+  if (r < 0) {
+    // EBUSY is a kernel that cannot rekey a socket.  The peer has been
+    // told that the key changes, so this connection is over either way;
+    // the next one starts with new keys.
+    if (r == -EBUSY) {
+      ldout(cct, 1) << __func__ << " this kernel cannot change the key of a"
+                    << " kTLS socket, dropping the connection instead"
+                    << dendl;
+    } else {
+      lderr(cct) << __func__ << " cannot hand the next transmit key to kTLS: "
+                 << cpp_strerror(r) << dendl;
+    }
+    return r;
+  }
+  ::ceph::crypto::zeroize_for_security(tls->tx_secret.data(),
+                                       tls->tx_secret.size());
+  tls->tx_secret = std::move(next);
+  tls->tx_bytes = 0;
+  tls->tx_rekey_requested = false;
+  tls->tx_rekeys++;
+  connection->logger->inc(l_msgr_tls_key_updates);
+  ldout(cct, 5) << __func__ << " transmit key update " << tls->tx_rekeys
+                << dendl;
+  return 0;
+}
+
+int ProtocolV2::handle_socket_control()
+{
+  if (!tls) {
+    return -EIO;
+  }
+  const int fd = connection->cs.fd();
+  unsigned char type = 0;
+  char buf[256];
+  const ssize_t n = ceph::tls::onwire::ktls_recv_control(
+    fd, &type, buf, sizeof(buf));
+  if (n < 0) {
+    return n;
+  }
+  if (type == ceph::tls::onwire::RECORD_TYPE_ALERT) {
+    ldout(cct, 1) << __func__ << " peer sent tls alert "
+                  << (n >= 2 ? static_cast<int>(buf[1]) : -1) << dendl;
+    return -ECONNRESET;
+  }
+  const int request = type == ceph::tls::onwire::RECORD_TYPE_HANDSHAKE ?
+    ceph::tls::onwire::parse_key_update(buf, n) : -EPROTO;
+  if (request < 0) {
+    lderr(cct) << __func__ << " unexpected tls record of type "
+               << static_cast<int>(type) << " and " << n << " bytes" << dendl;
+    return -EPROTO;
+  }
+
+  // the peer changed the key it transmits with: follow
+  std::string next = ceph::tls::onwire::next_traffic_secret(tls->rx_secret);
+  ceph::tls::onwire::traffic_keys_t keys;
+  if (next.empty() || !ceph::tls::onwire::derive_traffic_keys(next, &keys)) {
+    lderr(cct) << __func__ << " cannot derive the next tls receive key"
+               << dendl;
+    return -EIO;
+  }
+  const int r = ceph::tls::onwire::ktls_set_rx(fd, keys);
+  if (r < 0) {
+    if (r == -EBUSY) {
+      ldout(cct, 1) << __func__ << " this kernel cannot change the key of a"
+                    << " kTLS socket, dropping the connection instead"
+                    << dendl;
+    } else {
+      lderr(cct) << __func__ << " cannot hand the next receive key to kTLS: "
+                 << cpp_strerror(r) << dendl;
+    }
+    return r;
+  }
+  ::ceph::crypto::zeroize_for_security(tls->rx_secret.data(),
+                                       tls->rx_secret.size());
+  tls->rx_secret = std::move(next);
+  tls->rx_rekeys++;
+  connection->logger->inc(l_msgr_tls_key_updates);
+  ldout(cct, 5) << __func__ << " receive key update " << tls->rx_rekeys
+                << dendl;
+  if (request) {
+    // and wants us to change ours
+    tls->tx_rekey_requested = true;
+    connection->center->dispatch_event_external(connection->write_handler);
+  }
+  return 0;
+}
+
+CtPtr ProtocolV2::finish_client_tls_handshake()
+{
+  if (state != AUTH_CONNECTING_TLS) {
+    // faulted while Finished was on its way out
+    return nullptr;
+  }
+  if (tls_enable_ktls(false, true) < 0) {
+    return _fault();
+  }
+  tls_established();
+
+  // Our signature is due, but it waits for the server's: see
+  // handle_auth_signature().  What it covers ends here.
+  state = AUTH_CONNECTING_SIGN;
+  pre_auth.enabled = false;
+  return CONTINUE(read_frame);
+}
+
+CtPtr ProtocolV2::finish_server_tls_handshake()
+{
+  if (tls_enable_ktls(true, true) < 0) {
+    return _fault();
+  }
+  tls_established();
+
+  state = AUTH_ACCEPTING_SIGN;
+  return finish_auth();
 }
 
 CtPtr ProtocolV2::handle_client_ident(ceph::bufferlist &payload)
@@ -2860,6 +3344,7 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
   // no user outside its boundaries (simlarly to e.g. outgoing_bl).
   auto temp_stream_handlers = std::move(session_stream_handlers);
   auto temp_compression_handlers = std::move(session_compression_handlers);
+  auto temp_tls = std::move(tls);
   // exproto gets these again along with the handlers: a reset of it
   // that had to be deferred to its own thread wipes them first
   auto temp_auth_meta = auth_meta;
@@ -2897,6 +3382,8 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
         reconnecting=reconnecting,
         tx_is_rev1=tx_frame_asm.get_is_rev1(),
         rx_is_rev1=rx_frame_asm.get_is_rev1(),
+        with_data_crc=tx_frame_asm.get_with_data_crc(),
+        temp_tls=std::move(temp_tls),
         temp_auth_meta=std::move(temp_auth_meta),
         temp_comp_meta=std::move(temp_comp_meta),
         temp_stream_handlers=std::move(temp_stream_handlers),
@@ -2920,6 +3407,11 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
             exproto->tx_frame_asm.set_is_rev1(tx_is_rev1);
             exproto->rx_frame_asm.set_is_rev1(rx_is_rev1);
           }
+          // these go with the socket, which may have negotiated another
+          // mode than the one it replaces
+          exproto->tx_frame_asm.set_with_data_crc(with_data_crc);
+          exproto->rx_frame_asm.set_with_data_crc(with_data_crc);
+          exproto->tls = std::move(temp_tls);
           exproto->auth_meta = std::move(temp_auth_meta);
           exproto->comp_meta = std::move(temp_comp_meta);
           existing->write_lock.unlock();
@@ -3125,7 +3617,7 @@ CtPtr ProtocolV2::handle_compression_request(ceph::bufferlist &payload) {
 
   const int peer_type = connection->get_peer_type();
   if (Compressor::CompressionMode mode = messenger->comp_registry.get_mode(
-        peer_type, auth_meta->is_mode_secure());
+        peer_type, auth_meta->is_mode_encrypted());
       mode != Compressor::COMP_NONE && request.is_compress()) {
     comp_meta.con_method = messenger->comp_registry.pick_method(peer_type, request.preferred_methods());
     ldout(cct, 10) << __func__ << " Compressor(pick_method=" 

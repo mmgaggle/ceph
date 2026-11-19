@@ -93,7 +93,7 @@ Similarly, two options control whether IPv4 and IPv6 addresses are used:
 Connection modes
 ----------------
 
-The v2 protocol supports two connection modes:
+The v2 protocol supports three connection modes:
 
 * *crc* mode provides:
 
@@ -124,6 +124,24 @@ The v2 protocol supports two connection modes:
   which is generally very fast on modern processors (e.g., faster than
   a SHA-256 cryptographic hash).
 
+* *tls* mode provides what *secure* mode provides, with standard
+  TLS 1.3 in place of Ceph's own construction:
+
+  - the same initial authentication with CephX,
+  - a TLS 1.3 handshake keyed by it, with a fresh key exchange for every
+    connection (forward secrecy), and a hybrid post-quantum key exchange
+    where OpenSSL 3.5 or later is installed, and
+  - encryption and integrity protection of all traffic after that by the
+    kernel (kTLS), with AES-256-GCM.
+
+  *tls* mode needs the kernel's ``tls`` module on both ends
+  (``modprobe tls``; a daemon in a container cannot load it by itself),
+  and a kernel that can change the key of a connection while it is in
+  use (6.14 or later), or :confval:`ms_tls_reconnect_rekey`.  An endpoint
+  that lacks either does not offer the mode, and the connection uses the
+  next mode that both ends list.  Only the classic (non-Crimson)
+  messenger on ordinary TCP sockets implements it.
+
 Connection mode configuration options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -140,6 +158,12 @@ secure) requirements on communication with the monitors.
 .. confval:: ms_mon_cluster_mode
 .. confval:: ms_mon_service_mode
 .. confval:: ms_mon_client_mode
+
+These options apply to *tls* mode:
+
+.. confval:: ms_tls_groups
+.. confval:: ms_tls_rekey_bytes
+.. confval:: ms_tls_reconnect_rekey
 
 
 Compression modes

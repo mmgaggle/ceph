@@ -546,6 +546,75 @@ where epilogue is::
 
 late_status has the same meaning as in msgr2.1-crc mode.
 
+tls mode
+~~~~~~~~
+
+In tls mode (``CEPH_CON_MODE_TLS``), TLS 1.3 protects everything after
+the authentication exchange, and the kernel does the record protection
+(kTLS).  msgr2 itself neither encrypts nor authenticates a frame in this
+mode.
+
+The mode is negotiated like the others, in TAG_AUTH_REQUEST and
+TAG_AUTH_DONE.  An endpoint offers it, or picks it, only if it can run
+it: the connection is a kernel TCP socket and the kernel has the ``tls``
+upper layer protocol.  Peers that cannot agree on it fall back to the
+next mode they share.
+
+The authentication exchange leaves both peers with a connection secret,
+as it does for secure mode (64 bytes in this mode).  The pre-shared key
+of the TLS handshake is derived from it with HKDF-SHA384 and the label
+``ceph msgr2 tls 1.3 external psk v1``.  The handshake follows
+TAG_AUTH_DONE directly on the socket, as plain TLS records, not as
+frames:
+
+* TLS 1.3 only, ``TLS_AES_256_GCM_SHA384`` only
+* authenticated by the pre-shared key, always with an (EC)DHE or hybrid
+  key exchange (``psk_dhe_ke``); the groups come from
+  :confval:`ms_tls_groups`
+* no session tickets and no compatibility ``change_cipher_spec``
+  records, so that the client's ``Finished`` is the last handshake byte
+  in either direction
+
+::
+
+    client                                   server
+                     <- TAG_AUTH_DONE
+    ClientHello      ->
+                     <- ServerHello .. Finished
+    [receive -> kTLS]
+    Finished         ->
+    [transmit -> kTLS]                       [receive, transmit -> kTLS]
+                     <- TAG_AUTH_SIGNATURE
+    TAG_AUTH_SIGNATURE ->
+
+Once the handshake is complete, each peer hands the application traffic
+keys to the kernel and discards its TLS state.  The kernel takes over at
+its own read position in the stream, so neither peer may have read past
+the handshake.  The order above guarantees that: nothing follows the
+client's ``Finished`` until the server has answered it, which is why,
+unlike in the other modes, the client sends its TAG_AUTH_SIGNATURE only
+after it has received the server's.
+
+The signatures cover the TLS handshake bytes along with every frame that
+preceded them.  From TAG_AUTH_SIGNATURE on, frames have the msgr2.1-crc
+format, except that the segment crcs are zero and are not checked: TLS
+authenticates every byte.  The preamble crc is still computed and
+checked.
+
+A key of ``TLS_AES_256_GCM_SHA384`` is good for a limited amount of data
+(RFC 8446, section 5.5).  After :confval:`ms_tls_rekey_bytes` a peer
+sends a TLS ``KeyUpdate`` message, the last record under its old
+transmit key, and continues with the next generation.  The receiver
+derives the same generation for its receive key.  The two directions of
+a connection are updated independently.
+
+A kernel before 6.14 cannot change the key of a kTLS socket.  An endpoint
+with such a kernel does not offer the mode unless
+:confval:`ms_tls_reconnect_rekey` is set.  With it, the endpoint drops
+the connection where it would have updated the key, at a moment when
+nothing it sent is unacknowledged if there is one, and the session
+resumes on a new connection with new keys.
+
 Compression
 -----------
 Compression handshake is implemented using msgr2 feature-based handshaking.

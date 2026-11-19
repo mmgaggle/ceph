@@ -721,6 +721,8 @@ seastar::future<> ProtocolV2::client_auth(std::vector<uint32_t> &allowed_methods
     ABORT_IN_CLOSE(true);
   }
   auto& [auth_method, preferred_modes, bl_str] = request;
+  // tls mode is not implemented here yet: do not offer it
+  std::erase(preferred_modes, static_cast<uint32_t>(CEPH_CON_MODE_TLS));
   auto bl = to_bl(bl_str);
   auth_meta->auth_method = auth_method;
   auto frame = AuthRequestFrame::Encode(auth_method, preferred_modes, bl);
@@ -1162,6 +1164,8 @@ seastar::future<> ProtocolV2::_auth_bad_method(int r)
       as->get_supported_auth_methods(conn.get_peer_type()),
       as->get_supported_con_modes(conn.get_peer_type(), meta.auth_method));
   });
+  // tls mode is not implemented here yet: do not claim it
+  std::erase(allowed_modes, static_cast<uint32_t>(CEPH_CON_MODE_TLS));
   auto bad_method = AuthBadMethodFrame::Encode(
       auth_meta->auth_method, r, allowed_methods, allowed_modes);
   logger().warn("{} WRITE AuthBadMethodFrame: method={}, result={}, "
@@ -1247,6 +1251,9 @@ seastar::future<> ProtocolV2::server_auth()
                  conn, request.method(), request.preferred_modes(),
                  request.auth_payload().length());
   auth_meta->auth_method = request.method();
+  // tls mode is not implemented here yet: do not pick it
+  std::erase(request.preferred_modes(),
+             static_cast<uint32_t>(CEPH_CON_MODE_TLS));
   auth_meta->con_mode = co_await call_auth(
     [this, as=messenger.get_auth_server(), &request](AuthConnectionMeta &meta) {
     return as->pick_con_mode(

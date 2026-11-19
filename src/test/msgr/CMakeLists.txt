@@ -31,6 +31,11 @@ add_executable(unittest_frames_v2 test_frames_v2.cc)
 add_ceph_unittest(unittest_frames_v2)
 target_link_libraries(unittest_frames_v2 os global ${UNITTEST_LIBS})
 
+# unittest_tls_onwire
+add_executable(unittest_tls_onwire test_tls_onwire.cc)
+add_ceph_unittest(unittest_tls_onwire)
+target_link_libraries(unittest_tls_onwire ceph-common OpenSSL::SSL ${UNITTEST_LIBS})
+
 add_executable(unittest_comp_registry
   test_comp_registry.cc
   $<TARGET_OBJECTS:unit-main>

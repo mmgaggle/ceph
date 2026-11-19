@@ -39,6 +39,7 @@
 #include "global/global_init.h"
 #include "messages/MCommand.h"
 #include "messages/MPing.h"
+#include "msg/async/tls_onwire.h"
 #include "msg/Connection.h"
 #include "msg/Dispatcher.h"
 #include "msg/Message.h"
@@ -69,6 +70,17 @@ typedef boost::mt11213b gen_type;
 
 using namespace std;
 
+// CEPH_TEST_MSGR_CON_MODE=secure or =tls runs the tests in that
+// connection mode instead of crc.  See
+// DummyAuthClientServer::set_con_modes() for where the keys come from.
+static void set_con_mode_from_env(DummyAuthClientServer& auth)
+{
+  const char *mode = getenv("CEPH_TEST_MSGR_CON_MODE");
+  if (mode && !auth.set_con_mode(mode)) {
+    ceph_abort_msg("CEPH_TEST_MSGR_CON_MODE must be crc, secure or tls");
+  }
+}
+
 class MessengerTest : public ::testing::TestWithParam<const char*> {
  public:
   DummyAuthClientServer dummy_auth;
@@ -78,6 +90,7 @@ class MessengerTest : public ::testing::TestWithParam<const char*> {
   MessengerTest() : dummy_auth(g_ceph_context),
 		    server_msgr(NULL), client_msgr(NULL) {
     dummy_auth.auth_registry.refresh_config();
+    set_con_mode_from_env(dummy_auth);
   }
   void SetUp() override {
     std::string msgr_type = GetParam();
@@ -1185,6 +1198,138 @@ TEST_P(MessengerTest, SimpleMsgr2Test) {
   server_msgr->wait();
 }
 
+// tls mode over real sockets: the TLS handshake, the switch to kTLS and
+// frames without segment crcs.  The keys protect nothing here; see
+// DummyAuthClientServer::set_con_modes().
+TEST_P(MessengerTest, TlsModeTest) {
+  if (!ceph::tls::onwire::ktls_available()) {
+    GTEST_SKIP() << "no kTLS on this host (is the tls module loaded?)";
+  }
+  dummy_auth.set_con_modes({CEPH_CON_MODE_TLS});
+
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+					       server_msgr->get_myaddrs());
+  // from no data at all to a few hundred TLS records' worth
+  const size_t lens[] = {0, 1, 4096, 100000, 4 << 20};
+  for (size_t len : lens) {
+    bufferlist bl;
+    bl.append(std::string(len, 'x'));
+    MPing *m = new MPing();
+    m->set_data(bl);
+    ASSERT_EQ(conn->send_message(m), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait_for(l, 30s, [&] { return cli_dispatcher.got_new; });
+    ASSERT_TRUE(cli_dispatcher.got_new) << "no reply to " << len << " bytes";
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+  ASSERT_EQ(std::size(lens),
+	    static_cast<Session*>(conn->get_priv().get())->get_count());
+
+  for (Messenger *msgr : {server_msgr, client_msgr}) {
+    auto f = Formatter::create_unique("json");
+    std::ostringstream os;
+    msgr->dump(f.get());
+    f->flush(os);
+    const auto dump = os.str();
+    EXPECT_THAT(dump, ::testing::HasSubstr("\"con_mode\":\"tls\"")) << dump;
+    EXPECT_THAT(dump, ::testing::HasSubstr(
+		  "\"rx\":\"TLS_AES_256_GCM_SHA384\"")) << dump;
+    EXPECT_THAT(dump, ::testing::HasSubstr(
+		  "\"tx\":\"TLS_AES_256_GCM_SHA384\"")) << dump;
+    EXPECT_THAT(dump, ::testing::HasSubstr("\"tls_offload\":\"ktls\""))
+      << dump;
+  }
+
+  server_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->shutdown();
+  client_msgr->wait();
+}
+
+// Key updates under traffic: with a small budget per key, a connection
+// goes through many generations of keys and nobody notices.
+TEST_P(MessengerTest, TlsModeKeyUpdateTest) {
+  if (!ceph::tls::onwire::ktls_available()) {
+    GTEST_SKIP() << "no kTLS on this host (is the tls module loaded?)";
+  }
+  dummy_auth.set_con_modes({CEPH_CON_MODE_TLS});
+  const auto saved =
+    g_ceph_context->_conf.get_val<uint64_t>("ms_tls_rekey_bytes");
+  g_ceph_context->_conf.set_val("ms_tls_rekey_bytes", "1048576");
+  g_ceph_context->_conf.apply_changes(nullptr);
+
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  Messenger::Policy p = Messenger::Policy::stateful_server(0);
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT, p);
+  p = Messenger::Policy::lossless_peer(0);
+  client_msgr->set_policy(entity_name_t::TYPE_OSD, p);
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+					       server_msgr->get_myaddrs());
+  const int count = 64;
+  for (int i = 0; i < count; i++) {
+    bufferlist bl;
+    bl.append(std::string(600000 + i, 'a' + i % 26));
+    MPing *m = new MPing();
+    m->set_data(bl);
+    ASSERT_EQ(conn->send_message(m), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait_for(l, 30s, [&] { return cli_dispatcher.got_new; });
+    ASSERT_TRUE(cli_dispatcher.got_new) << "no reply to message " << i;
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+  ASSERT_EQ(static_cast<uint64_t>(count),
+	    static_cast<Session*>(conn->get_priv().get())->get_count());
+
+  // 38 MB went one way: dozens of generations there, and the receiver
+  // followed each of them.  The replies carry no data.
+  auto key_updates = [](Messenger *msgr, const char *direction) {
+    auto f = Formatter::create_unique("json");
+    std::ostringstream os;
+    msgr->dump(f.get());
+    f->flush(os);
+    const std::string dump = os.str();
+    const std::string key = std::string("\"tls_") + direction + "_key_updates\":";
+    uint64_t most = 0;
+    for (auto pos = dump.find(key); pos != std::string::npos;
+	 pos = dump.find(key, pos + 1)) {
+      most = std::max<uint64_t>(most, strtoull(dump.c_str() + pos + key.size(),
+					       nullptr, 10));
+    }
+    return most;
+  };
+  const uint64_t sent = key_updates(client_msgr, "tx");
+  EXPECT_GE(sent, 30u);
+  EXPECT_EQ(sent, key_updates(server_msgr, "rx"));
+  EXPECT_EQ(0u, key_updates(server_msgr, "tx"));
+  EXPECT_EQ(0u, key_updates(client_msgr, "rx"));
+
+  g_ceph_context->_conf.set_val("ms_tls_rekey_bytes", std::to_string(saved));
+  g_ceph_context->_conf.apply_changes(nullptr);
+  server_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->shutdown();
+  client_msgr->wait();
+}
+
 TEST_P(MessengerTest, FeatureTest) {
   FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
   entity_addr_t bind_addr;
@@ -1913,6 +2058,7 @@ class SyntheticWorkload {
       max_connections(_max_connections) {
 
     dummy_auth.auth_registry.refresh_config();
+    set_con_mode_from_env(dummy_auth);
     Messenger *msgr;
     int base_port = 16800;
     entity_addr_t bind_addr;

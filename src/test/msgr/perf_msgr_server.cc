@@ -122,6 +122,9 @@ class MessengerServer {
     dummy_auth.auth_registry.refresh_config();
       msgr->set_auth_server(&dummy_auth);
   }
+  bool set_con_mode(const string &mode) {
+    return dummy_auth.set_con_mode(mode);
+  }
   ~MessengerServer() {
     msgr->shutdown();
     msgr->wait();
@@ -137,10 +140,11 @@ class MessengerServer {
 };
 
 void usage(const string &name) {
-  cerr << "Usage: " << name << " [bind ip:port] [server worker threads] [thinktime us]" << std::endl;
+  cerr << "Usage: " << name << " [bind ip:port] [server worker threads] [thinktime us] [con mode]" << std::endl;
   cerr << "       [bind ip:port]: The ip:port pair to bind, client need to specify this pair to connect" << std::endl;
   cerr << "       [server worker threads]: threads will process incoming messages and reply(matching pg threads)" << std::endl;
   cerr << "       [thinktime]: sleep time when do dispatching(match fast dispatch logic in OSD.cc)" << std::endl;
+  cerr << "       [con mode]: optional, one of crc (default), secure, tls; clients must be started with the same" << std::endl;
 }
 
 int main(int argc, char **argv)
@@ -171,6 +175,13 @@ int main(int argc, char **argv)
   cerr << "       thinktime(us) " << think_time << std::endl;
 
   MessengerServer server(public_msgr_type, args[0], worker_threads, think_time);
+  if (args.size() > 3) {
+    if (!server.set_con_mode(args[3])) {
+      usage(argv[0]);
+      return 1;
+    }
+    cerr << "       connection mode " << args[3] << std::endl;
+  }
   server.start();
 
   return 0;

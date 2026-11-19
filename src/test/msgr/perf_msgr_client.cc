@@ -123,6 +123,9 @@ class MessengerClient {
       type(t), serveraddr(addr), think_time_us(delay),
       dummy_auth(g_ceph_context) {
   }
+  bool set_con_mode(const string &mode) {
+    return dummy_auth.set_con_mode(mode);
+  }
   ~MessengerClient() {
     for (uint64_t i = 0; i < clients.size(); ++i)
       delete clients[i];
@@ -167,13 +170,14 @@ void MessengerClient::ClientDispatcher::ms_fast_dispatch(Message *m) {
 
 
 void usage(const string &name) {
-  cout << "Usage: " << name << " [server ip:port] [numjobs] [concurrency] [ios] [thinktime us] [msg length]" << std::endl;
+  cout << "Usage: " << name << " [server ip:port] [numjobs] [concurrency] [ios] [thinktime us] [msg length] [con mode]" << std::endl;
   cout << "       [server ip:port]: connect to the ip:port pair" << std::endl;
   cout << "       [numjobs]: how much client threads spawned and do benchmark" << std::endl;
   cout << "       [concurrency]: the max inflight messages(like iodepth in fio)" << std::endl;
   cout << "       [ios]: how much messages sent for each client" << std::endl;
   cout << "       [thinktime]: sleep time when do fast dispatching(match client logic)" << std::endl;
   cout << "       [msg length]: message data bytes" << std::endl;
+  cout << "       [con mode]: optional, one of crc (default), secure, tls; the server must be started with the same" << std::endl;
 }
 
 int main(int argc, char **argv)
@@ -208,6 +212,13 @@ int main(int argc, char **argv)
   cout << "       message data bytes " << len << std::endl;
 
   MessengerClient client(public_msgr_type, args[0], think_time);
+  if (args.size() > 6) {
+    if (!client.set_con_mode(args[6])) {
+      usage(argv[0]);
+      return 1;
+    }
+    cout << "       connection mode " << args[6] << std::endl;
+  }
 
   client.ready(concurrent, numjobs, ios, len);
   Cycles::init();

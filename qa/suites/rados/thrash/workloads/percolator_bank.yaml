@@ -1,0 +1,17 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+      - \(PG_AVAILABILITY\)
+      - \(PG_DEGRADED\)
+    conf:
+      osd:
+        osd max write op reply len: 65536
+        osd class load list: "cephfs hello journal lock log numops otp rbd refcount rgw rgw_gc timeindex user version cas cmpomap queue 2pc_queue fifo sem_set percolator"
+        osd class default list: "cephfs hello journal lock log numops otp rbd refcount rgw rgw_gc timeindex user version cas cmpomap queue 2pc_queue fifo sem_set percolator"
+tasks:
+- workunit:
+    clients:
+      client.0:
+        - cls/test_cls_percolator.sh
+        - cls/test_cls_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 180

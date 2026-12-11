@@ -1055,6 +1055,21 @@ uint32_t OpsExecuter::get_pool_stripe_width() const {
   return pg->get_pgpool().info.get_stripe_width();
 }
 
+void OpsExecuter::get_pg_interval(int64_t *pool,
+                                  uint32_t *pg_seed,
+                                  uint32_t *same_interval_since) const {
+  const pg_info_t& info = pg->get_info();
+  if (pool) {
+    *pool = info.pgid.pgid.m_pool;
+  }
+  if (pg_seed) {
+    *pg_seed = info.pgid.pgid.m_seed;
+  }
+  if (same_interval_since) {
+    *same_interval_since = info.history.same_interval_since;
+  }
+}
+
 // Defined here because there is a circular dependency between OpsExecuter and PG
 uint64_t OpsExecuter::get_up_osd_features() const {
   return pg->get_osdmap()->get_up_osd_features();

@@ -60,6 +60,7 @@ if(NOT WIN32)
   add_subdirectory(cls_cmpomap)
   add_subdirectory(cls_fifo)
   add_subdirectory(cls_sem_set)
+  add_subdirectory(cls_percolator)
   add_subdirectory(journal)
 
   add_subdirectory(erasure-code)

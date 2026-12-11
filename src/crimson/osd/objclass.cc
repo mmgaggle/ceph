@@ -524,6 +524,15 @@ uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx)
   return ox->get_pool_stripe_width();
 }
 
+void cls_get_pg_interval(cls_method_context_t hctx,
+                         int64_t *pool,
+                         uint32_t *pg_seed,
+                         uint32_t *same_interval_since)
+{
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  ox->get_pg_interval(pool, pg_seed, same_interval_since);
+}
+
 ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx)
 {
   auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);

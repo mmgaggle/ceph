@@ -1,0 +1,52 @@
+overrides:
+  workunit:
+    watchdog: true
+  ceph:
+    conf:
+      osd:
+        debug osd: 20
+        osd op queue: debug_random
+        osd op queue cut off: debug_random
+        osd debug verify missing on start: true
+        osd debug verify cached snaps: true
+        bluestore zero block detection: true
+        osd mclock override recovery settings: true
+        osd mclock profile: high_recovery_ops
+        osd mclock skip benchmark: true
+        osd max markdown count: 1000
+        osd max write op reply len: 65536
+        osd class load list: "cephfs hello journal lock log numops otp rbd refcount rgw rgw_gc timeindex user version cas cmpomap queue 2pc_queue fifo sem_set percolator"
+        osd class default list: "cephfs hello journal lock log numops otp rbd refcount rgw rgw_gc timeindex user version cas cmpomap queue 2pc_queue fifo sem_set percolator"
+      mon:
+        mon scrub interval: 300
+        debug mon: 30
+    log-ignorelist:
+      - overall HEALTH_
+      - \(OSDMAP_FLAGS\)
+      - \(OSD_
+      - \(PG_
+      - \(POOL_
+      - \(SMALLER_PGP_NUM\)
+      - \(OBJECT_
+      - \(TOO_FEW_PGS\)
+      - \(REQUEST_SLOW\)
+      - SLOW_OPS
+      - slow request
+      - timeout on replica
+      - late reservation from
+      - OSD_DOWN
+      - PG_DEGRADED
+      - PG_AVAILABILITY
+      - POOL_APP_NOT_ENABLED
+      - Degraded data redundancy
+      - is down
+      - osds down
+      - marked LAGGY
+      - pg .*? is .*?degraded.*?, acting
+      - pg .*? is stuck
+      - pg degraded
+      - pgs degraded
+      - pgs undersized
+      - but it is still running
+      - objects unfound and apparently lost
+      - \(OSD_SLOW_PING_TIME

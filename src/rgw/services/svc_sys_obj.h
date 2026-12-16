@@ -263,6 +263,10 @@ public:
     return Pool(core_svc, pool);
   }
 
+  librados::Rados* get_rados() const {
+    return rados;
+  }
+
   RGWSI_Zone *get_zone_svc();
 };
 

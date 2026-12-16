@@ -50,6 +50,7 @@
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
 #include "rgw_oidc_provider.h"
+#include "rgw_percolator_iam_groups.h"
 #include "rgw_rados.h"
 #include "rgw_rest_bucket.h"
 #include "rgw_rest_config.h"
@@ -2330,9 +2331,85 @@ int RadosStore::list_group_users(const DoutPrefixProvider* dpp,
                                  uint32_t max_items,
                                  UserList& listing)
 {
-  // fetch the list of user ids from cls_user
+  // fetch the list of user ids
   librados::Rados& rados = *getRados()->get_rados_handle();
   const RGWZoneParams& zone = svc()->zone->get_zone_params();
+  if (rgw::percolator::iam_groups::enabled(ctx())) {
+    rgw::percolator::iam_groups::ClientHandle ph;
+    int pr = rgw::percolator::iam_groups::get_client(
+        ctx(), &rados, zone.control_pool.name, zone.domain_root.name, ph);
+    if (pr < 0) {
+      return pr;
+    }
+    const uint64_t snap_ts = rgw::percolator::iam_groups::ScopedSnapshotTs::current();
+    // Copy marker before clearing listing.next_marker (caller may alias them!)
+    const std::string start_marker(marker);
+    const size_t initial_users = listing.users.size();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      listing.users.resize(initial_users);
+      std::unique_ptr<rados::percolator::Txn> txn;
+      pr = ph.client->begin_read_only(txn, snap_ts);
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      bufferlist gbl;
+      bool gfound = false;
+      uint64_t gcts = 0;
+      pr = txn->get(ph.pool, rgw::percolator::iam_groups::group_info_oid(id),
+                    "info", gbl, gfound, &gcts);
+      if (pr == -ESTALE && snap_ts == 0) {
+        continue;
+      }
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      if (gfound || gcts > 0) {
+        std::map<std::string, bufferlist> items;
+        pr = txn->scan(ph.pool, rgw::percolator::iam_groups::group_members_oid(id),
+                       "u:", items, 10000);
+        if (pr == -ESTALE && snap_ts == 0) {
+          continue;
+        }
+        if (pr < 0) {
+          return rgw::percolator::iam_groups::map_backend_error(pr);
+        }
+        listing.next_marker.clear();
+        std::string last_key;
+        uint32_t added = 0;
+        for (const auto& [k, v] : items) {
+          if (!start_marker.empty() && k <= start_marker) {
+            continue;
+          }
+          rgw_user uid;
+          uid.tenant = tenant;
+          uid.id = v.to_str();
+
+          RGWUserInfo info;
+          int ur = ctl()->user->get_info_by_uid(dpp, uid, &info, y);
+          if (ur == -ENOENT) {
+            continue;
+          }
+          if (ur < 0) {
+            return ur;
+          }
+          if (added >= max_items) {
+            listing.next_marker = last_key;
+            break;
+          }
+          listing.users.push_back(std::move(info));
+          last_key = k;
+          ++added;
+        }
+        return 0;
+      }
+      // Never written in Percolator: upgrade-safe fallback to legacy cls_user index
+      break;
+    }
+    if (pr == -ESTALE) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+  }
+
   const rgw_raw_obj& obj = rgwrados::group::get_users_obj(zone, id);
   const std::string path_prefix; // empty
   std::vector<std::string> ids;
@@ -2343,10 +2420,10 @@ int RadosStore::list_group_users(const DoutPrefixProvider* dpp,
   }
 
   // load the user metadata for each
-  for (auto& id : ids) {
+  for (auto& uid_str : ids) {
     rgw_user uid;
     uid.tenant = tenant;
-    uid.id = std::move(id);
+    uid.id = std::move(uid_str);
 
     RGWUserInfo info;
     r = ctl()->user->get_info_by_uid(dpp, uid, &info, y);
@@ -2369,6 +2446,59 @@ int RadosStore::count_account_groups(const DoutPrefixProvider* dpp,
 {
   librados::Rados& rados = *getRados()->get_rados_handle();
   const RGWZoneParams& zone = svc()->zone->get_zone_params();
+  if (rgw::percolator::iam_groups::enabled(ctx())) {
+    rgw::percolator::iam_groups::ClientHandle ph;
+    int pr = rgw::percolator::iam_groups::get_client(
+        ctx(), &rados, zone.control_pool.name, zone.domain_root.name, ph);
+    if (pr < 0) {
+      return pr;
+    }
+    const uint64_t snap_ts = rgw::percolator::iam_groups::ScopedSnapshotTs::current();
+    const std::string aoid = rgw::percolator::iam_groups::acct_groups_oid(account_id);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      std::unique_ptr<rados::percolator::Txn> txn;
+      pr = ph.client->begin_read_only(txn, snap_ts);
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      bufferlist cbl;
+      bool cfound = false;
+      uint64_t ccts = 0;
+      pr = txn->get(ph.pool, aoid, "meta:count", cbl, cfound, &ccts);
+      if (pr == -ESTALE && snap_ts == 0) {
+        continue;
+      }
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      if (cfound) {
+        try {
+          auto it = cbl.cbegin();
+          ceph::decode(count, it);
+          return 0;
+        } catch (const buffer::error&) {
+          return -EIO;
+        }
+      }
+      std::map<std::string, bufferlist> items;
+      pr = txn->scan(ph.pool, aoid, "item:", items, 10000);
+      if (pr == -ESTALE && snap_ts == 0) {
+        continue;
+      }
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      if (!items.empty() || ccts > 0) {
+        count = static_cast<uint32_t>(items.size());
+        return 0;
+      }
+      // Never written in Percolator: upgrade-safe fallback to legacy cls_user count
+      break;
+    }
+    if (pr == -ESTALE) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+  }
   const rgw_raw_obj& obj = rgwrados::account::get_groups_obj(zone, account_id);
   return rgwrados::account::resource_count(dpp, y, rados, obj, count);
 }
@@ -2381,9 +2511,104 @@ int RadosStore::list_account_groups(const DoutPrefixProvider* dpp,
                                     uint32_t max_items,
                                     GroupList& listing)
 {
-  // fetch the list of group ids from cls_user
+  // fetch the list of group ids
   librados::Rados& rados = *getRados()->get_rados_handle();
   const RGWZoneParams& zone = svc()->zone->get_zone_params();
+  if (rgw::percolator::iam_groups::enabled(ctx())) {
+    rgw::percolator::iam_groups::ClientHandle ph;
+    int pr = rgw::percolator::iam_groups::get_client(
+        ctx(), &rados, zone.control_pool.name, zone.domain_root.name, ph);
+    if (pr < 0) {
+      return pr;
+    }
+    const uint64_t snap_ts = rgw::percolator::iam_groups::ScopedSnapshotTs::current();
+    const std::string aoid = rgw::percolator::iam_groups::acct_groups_oid(account_id);
+    // Copy marker before clearing listing.next_marker (caller may alias them!)
+    const std::string start_marker(marker);
+    const size_t initial_groups = listing.groups.size();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      listing.groups.resize(initial_groups);
+      std::unique_ptr<rados::percolator::Txn> txn;
+      pr = ph.client->begin_read_only(txn, snap_ts);
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      bufferlist cbl;
+      bool cfound = false;
+      uint64_t ccts = 0;
+      pr = txn->get(ph.pool, aoid, "meta:count", cbl, cfound, &ccts);
+      if (pr == -ESTALE && snap_ts == 0) {
+        continue;
+      }
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      std::map<std::string, bufferlist> items;
+      pr = txn->scan(ph.pool, aoid, "item:", items, 10000);
+      if (pr == -ESTALE && snap_ts == 0) {
+        continue;
+      }
+      if (pr < 0) {
+        return rgw::percolator::iam_groups::map_backend_error(pr);
+      }
+      if (!items.empty() || cfound || ccts > 0) {
+        listing.next_marker.clear();
+        std::string last_key;
+        uint32_t added = 0;
+        bool stale_retry = false;
+        for (const auto& [k, v] : items) {
+          if (!start_marker.empty() && k <= start_marker) {
+            continue;
+          }
+          const std::string gid = v.to_str();
+          bufferlist gbl;
+          bool gfound = false;
+          pr = txn->get(ph.pool, rgw::percolator::iam_groups::group_info_oid(gid),
+                        "info", gbl, gfound);
+          if (pr == -ESTALE && snap_ts == 0) {
+            stale_retry = true;
+            break;
+          }
+          if (pr < 0) {
+            return rgw::percolator::iam_groups::map_backend_error(pr);
+          }
+          if (!gfound) {
+            continue;
+          }
+          RGWGroupInfo info;
+          try {
+            rgw::percolator::iam_groups::PercolatorGroupRecord rec;
+            auto it = gbl.cbegin();
+            decode(rec, it);
+            auto iit = rec.info_bl.cbegin();
+            decode(info, iit);
+          } catch (const buffer::error&) {
+            return -EIO;
+          }
+          if (!path_prefix.empty() && !info.path.starts_with(path_prefix)) {
+            continue;
+          }
+          if (added >= max_items) {
+            listing.next_marker = last_key;
+            break;
+          }
+          listing.groups.push_back(std::move(info));
+          last_key = k;
+          ++added;
+        }
+        if (stale_retry) {
+          continue;
+        }
+        return 0;
+      }
+      // Never written in Percolator: upgrade-safe fallback to legacy cls_user index
+      break;
+    }
+    if (pr == -ESTALE) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+  }
+
   const rgw_raw_obj& obj = rgwrados::account::get_groups_obj(zone, account_id);
   std::vector<std::string> ids;
   int r = rgwrados::groups::list(dpp, y, rados, obj, marker, path_prefix,

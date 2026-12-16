@@ -612,7 +612,7 @@ public:
   RGWReshard* reshard{nullptr};
   std::shared_ptr<RGWReshardWait> reshard_wait;
 
-  virtual ~RGWRados() = default;
+  virtual ~RGWRados();
 
   tombstone_cache_t *get_tombstone_cache() {
     return obj_tombstone_cache;
@@ -1841,6 +1841,10 @@ public:
   uint64_t instance_id();
 
   librados::Rados* get_rados_handle();
+
+  // Initialize Percolator IAM Groups pool and client when
+  // rgw_percolator_iam_groups is enabled.
+  int init_percolator_iam_groups(const DoutPrefixProvider* dpp);
 
   int delete_tail_obj_aio(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj,
                           const std::string& tag, std::list<librados::AioCompletion *>& handles);

@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_iam_groups.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -1233,6 +1234,13 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  rgw::percolator::iam_groups::shutdown_client(&rados);
+}
+
+RGWRados::~RGWRados()
+{
+  rgw::percolator::iam_groups::shutdown_client(&rados);
 }
 
 /** 
@@ -1386,6 +1394,14 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  if (cct->_conf.get_val<bool>("rgw_percolator_iam_groups")) {
+    int pr = init_percolator_iam_groups(dpp);
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator IAM Groups at startup ret="
+                        << pr << dendl;
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -12814,6 +12830,46 @@ uint64_t RGWRados::next_bucket_id()
 librados::Rados* RGWRados::get_rados_handle()
 {
   return &rados;
+}
+
+int RGWRados::init_percolator_iam_groups(const DoutPrefixProvider* dpp)
+{
+  if (!cct || !cct->_conf.get_val<bool>("rgw_percolator_iam_groups")) {
+    return 0;
+  }
+
+  std::string control_pool;
+  std::string domain_root;
+  if (svc.zone) {
+    const auto& zp = svc.zone->get_zone_params();
+    control_pool = zp.control_pool.name;
+    domain_root = zp.domain_root.name;
+  }
+  const std::string pool_name =
+      rgw::percolator::iam_groups::resolve_pool(cct, control_pool, domain_root);
+  if (pool_name.empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_percolator_iam_groups enabled but no "
+                         "rgw_percolator_pool or zone control_pool configured" << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  librados::IoCtx ioctx;
+  int r = open_pool_ctx(dpp, rgw_pool(pool_name), ioctx, true, false);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator IAM Groups pool "
+                      << pool_name << " ret=" << r << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  rgw::percolator::iam_groups::ClientHandle handle;
+  r = rgw::percolator::iam_groups::get_client(
+      cct, &rados, control_pool, domain_root, handle);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator IAM Groups client ret="
+                      << r << dendl;
+    return r;
+  }
+  return 0;
 }
 
 int RGWRados::delete_tail_obj_aio(const DoutPrefixProvider *dpp,

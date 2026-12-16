@@ -111,4 +111,5 @@ Other
    Export over NFS <nfs>
    Share over SMB <smb>
    Full Object Deduplication <s3_objects_dedup>
+   Percolator-Backed Atomic IAM Groups <percolator-iam-groups>
    S3 Vectors <s3vectors>

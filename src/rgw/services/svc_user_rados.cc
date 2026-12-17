@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <vector>
+
 #include <boost/algorithm/string.hpp>
 
 #include "svc_user.h"
@@ -20,7 +22,7 @@
 
 #include "driver/rados/account.h"
 #include "driver/rados/buckets.h"
-#include "driver/rados/group.h"
+#include "driver/rados/rgw_percolator_iam_groups.h"
 #include "driver/rados/users.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -36,14 +38,15 @@ RGWSI_User_RADOS::RGWSI_User_RADOS(CephContext *cct): RGWSI_User(cct) {
 RGWSI_User_RADOS::~RGWSI_User_RADOS() {
 }
 
-void RGWSI_User_RADOS::init(librados::Rados* rados_,
+void RGWSI_User_RADOS::init(RGWRados* store_,
                             RGWSI_Zone *_zone_svc,
                             RGWSI_MDLog *mdlog_svc,
                             RGWSI_SysObj *_sysobj_svc,
                             RGWSI_SysObj_Cache *_cache_svc)
 {
   svc.user = this;
-  rados = rados_;
+  store = store_;
+  rados = store_ ? store_->get_rados_handle() : nullptr;
   svc.zone = _zone_svc;
   svc.mdlog = mdlog_svc;
   svc.sysobj = _sysobj_svc;
@@ -174,6 +177,151 @@ static bool swift_key_active(const RGWUserInfo* info, const std::string& id) {
   auto i = info->swift_keys.find(id);
   return i != info->swift_keys.end() && i->second.active;
 }
+
+namespace {
+
+inline int perc_txn_err(int r) {
+  if (r == -ESTALE || r == -EAGAIN || r == -ECANCELED) {
+    return r;
+  }
+  return rgw::percolator::map_backend_error(r);
+}
+
+// Atomically add user (keyed by immutable user_id, NOT mutable display_name)
+// into perc.group.members.<gid> and bump membership_ver on perc.group.info.<gid>
+// so concurrent DeleteGroup has a strict WW-conflict (#81348/#81349/#81350/#81351).
+int percolator_add_user_to_groups(const DoutPrefixProvider* dpp,
+                                  RGWRados& store,
+                                  const RGWUserInfo& info,
+                                  const std::vector<std::string>& group_ids) {
+  if (group_ids.empty()) {
+    return 0;
+  }
+
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = store.get_percolator_core(dpp, core);
+  if (r < 0) {
+    return r;
+  }
+
+  const std::string& pool = core->pool();
+  const std::string mkey = "u:" + info.user_id.to_str();
+
+  rados::percolator::TxnOptions opts;
+  opts.use_async_commit = true;
+  opts.allow_one_pc = true;
+
+  return core->run_txn(
+      [&](rados::percolator::Txn& txn) -> int {
+        for (const auto& group_id : group_ids) {
+          const std::string goid =
+              rgw::percolator::iam_groups::group_info_oid(group_id);
+          bufferlist gbl;
+          rgw::percolator::ReadState gst = rgw::percolator::ReadState::ABSENT;
+          int tr = rgw::percolator::txn_get_state(txn, pool, goid, "info",
+                                                  gbl, gst);
+          if (tr < 0) {
+            return perc_txn_err(tr);
+          }
+          if (gst != rgw::percolator::ReadState::FOUND) {
+            return rgw::percolator::kErrLogicalNotFound;
+          }
+
+          rgw::percolator::iam_groups::PercolatorGroupRecord grec;
+          try {
+            auto git = gbl.cbegin();
+            decode(grec, git);
+          } catch (const buffer::error&) {
+            return -EIO;
+          }
+          grec.membership_ver++;
+          bufferlist new_gbl;
+          encode(grec, new_gbl);
+          tr = txn.put(pool, goid, "info", std::move(new_gbl),
+                       rados::percolator::AssertMode::EXISTS);
+          if (tr < 0) {
+            return perc_txn_err(tr);
+          }
+          tr = txn.put_str(
+              pool, rgw::percolator::iam_groups::group_members_oid(group_id),
+              mkey, info.user_id.id);
+          if (tr < 0) {
+            return perc_txn_err(tr);
+          }
+        }
+        return 0;
+      },
+      /*max_retries=*/64,
+      opts);
+}
+
+// Atomically remove user (keyed by immutable user_id) from perc.group.members.<gid>
+// and bump membership_ver on perc.group.info.<gid> if the group still exists.
+int percolator_remove_user_from_groups(const DoutPrefixProvider* dpp,
+                                       RGWRados& store,
+                                       const std::string& uid_str,
+                                       const std::vector<std::string>& group_ids) {
+  if (group_ids.empty()) {
+    return 0;
+  }
+
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = store.get_percolator_core(dpp, core);
+  if (r < 0) {
+    return r;
+  }
+
+  const std::string& pool = core->pool();
+  const std::string mkey = "u:" + uid_str;
+
+  rados::percolator::TxnOptions opts;
+  opts.use_async_commit = true;
+  opts.allow_one_pc = true;
+
+  return core->run_txn(
+      [&](rados::percolator::Txn& txn) -> int {
+        for (const auto& group_id : group_ids) {
+          const std::string goid =
+              rgw::percolator::iam_groups::group_info_oid(group_id);
+          const std::string moid =
+              rgw::percolator::iam_groups::group_members_oid(group_id);
+          bufferlist gbl;
+          rgw::percolator::ReadState gst = rgw::percolator::ReadState::ABSENT;
+          int tr = rgw::percolator::txn_get_state(txn, pool, goid, "info",
+                                                  gbl, gst);
+          if (tr < 0) {
+            return perc_txn_err(tr);
+          }
+
+          tr = txn.del(pool, moid, mkey);
+          if (tr < 0) {
+            return perc_txn_err(tr);
+          }
+          if (gst == rgw::percolator::ReadState::FOUND) {
+            rgw::percolator::iam_groups::PercolatorGroupRecord grec;
+            try {
+              auto git = gbl.cbegin();
+              decode(grec, git);
+            } catch (const buffer::error&) {
+              return -EIO;
+            }
+            grec.membership_ver++;
+            bufferlist new_gbl;
+            encode(grec, new_gbl);
+            tr = txn.put(pool, goid, "info", std::move(new_gbl),
+                         rados::percolator::AssertMode::EXISTS);
+            if (tr < 0) {
+              return perc_txn_err(tr);
+            }
+          }
+        }
+        return 0;
+      },
+      /*max_retries=*/64,
+      opts);
+}
+
+} // anonymous namespace
 
 class PutOperation
 {
@@ -361,25 +509,6 @@ public:
           << " to account " << info.account_id << dendl;
     }
 
-    for (const auto& group_id : info.group_ids) {
-      if (old_info && old_info->group_ids.count(group_id)) {
-        continue;
-      }
-      // link the user to its group
-      const RGWZoneParams& zone = svc.zone->get_zone_params();
-      const auto& users = rgwrados::group::get_users_obj(zone, group_id);
-      ret = rgwrados::users::add(dpp, y, rados, users, info, false,
-                                 std::numeric_limits<uint32_t>::max());
-      if (ret < 0) {
-        ldpp_dout(dpp, 20) << "WARNING: failed to link user "
-            << info.user_id << " to group " << group_id
-            << ": " << cpp_strerror(ret) << dendl;
-        return ret;
-      }
-      ldpp_dout(dpp, 20) << "linked user " << info.user_id
-          << " to group " << group_id << dendl;
-    }
-
     return 0;
   }
 
@@ -440,20 +569,6 @@ public:
       }
     }
 
-    for (const auto& group_id : old_info.group_ids) {
-      if (info.group_ids.count(group_id)) {
-        continue;
-      }
-      // remove from the old group
-      const RGWZoneParams& zone = svc.zone->get_zone_params();
-      const auto& users = rgwrados::group::get_users_obj(zone, group_id);
-      ret = rgwrados::users::remove(dpp, y, rados, users, old_info.display_name);
-      if (ret < 0 && ret != -ENOENT) {
-        set_err_msg("ERROR: could not unlink from group " + group_id);
-        return ret;
-      }
-    }
-
     return 0;
   }
 
@@ -479,9 +594,64 @@ int RGWSI_User_RADOS::store_user_info(const RGWUserInfo& info,
     return r;
   }
 
+  const bool uid_changed = old_info && old_info->user_id != info.user_id;
+  std::vector<std::string> to_add;
+  for (const auto& group_id : info.group_ids) {
+    if (old_info && old_info->group_ids.count(group_id) && !uid_changed) {
+      continue;
+    }
+    to_add.push_back(group_id);
+  }
+  if (!to_add.empty()) {
+    if (!store) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+    r = percolator_add_user_to_groups(dpp, *store, info, to_add);
+    if (r < 0) {
+      return r;
+    }
+  }
+
   r = op.put(dpp);
   if (r < 0) {
+    if (!to_add.empty() && store) {
+      RGWUserInfo live_info;
+      int rr = read_user_info(info.user_id, &live_info, nullptr, nullptr,
+                              nullptr, nullptr, y, dpp);
+      std::vector<std::string> to_undo;
+      for (const auto& gid : to_add) {
+        if (rr < 0 || !live_info.group_ids.count(gid)) {
+          to_undo.push_back(gid);
+        }
+      }
+      if (!to_undo.empty()) {
+        (void)percolator_remove_user_from_groups(dpp, *store,
+                                                 info.user_id.to_str(),
+                                                 to_undo);
+      }
+    }
     return r;
+  }
+
+  if (old_info) {
+    std::vector<std::string> to_rm;
+    for (const auto& group_id : old_info->group_ids) {
+      if (info.group_ids.count(group_id) && !uid_changed) {
+        continue;
+      }
+      to_rm.push_back(group_id);
+    }
+    if (!to_rm.empty()) {
+      if (!store) {
+        return -ERR_SERVICE_UNAVAILABLE;
+      }
+      r = percolator_remove_user_from_groups(dpp, *store,
+                                             old_info->user_id.to_str(),
+                                             to_rm);
+      if (r < 0) {
+        return r;
+      }
+    }
   }
 
   r = op.complete(dpp);
@@ -600,13 +770,17 @@ int RGWSI_User_RADOS::remove_user_info(const RGWUserInfo& info,
     }
   }
 
-  for (const auto& group_id : info.group_ids) {
-    const RGWZoneParams& zone = svc.zone->get_zone_params();
-    const auto& users = rgwrados::group::get_users_obj(zone, group_id);
-    ret = rgwrados::users::remove(dpp, y, *rados, users, info.display_name);
-    if (ret < 0 && ret != -ENOENT) {
-      ldpp_dout(dpp, 0) << "ERROR: could not unlink from group "
-          << group_id << ": " << cpp_strerror(ret) << dendl;
+  if (!info.group_ids.empty()) {
+    if (!store) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+    std::vector<std::string> to_rm(info.group_ids.begin(), info.group_ids.end());
+    ret = percolator_remove_user_from_groups(dpp, *store,
+                                             info.user_id.to_str(),
+                                             to_rm);
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not unlink user " << info.user_id
+          << " from percolator groups: " << cpp_strerror(ret) << dendl;
       return ret;
     }
   }

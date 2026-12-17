@@ -50,6 +50,7 @@
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
 #include "rgw_oidc_provider.h"
+#include "rgw_percolator_iam_groups.h"
 #include "rgw_rados.h"
 #include "rgw_rest_bucket.h"
 #include "rgw_rest_config.h"
@@ -91,7 +92,6 @@
 #include "account.h"
 #include "buckets.h"
 #include "group.h"
-#include "groups.h"
 #include "oidc.h"
 #include "rgw_pubsub.h"
 #include "role.h"
@@ -362,9 +362,6 @@ int RadosUser::list_groups(const DoutPrefixProvider* dpp, optional_yield y,
                            std::string_view marker, uint32_t max_items,
                            GroupList& listing)
 {
-  RGWSI_SysObj& sysobj = *store->svc()->sysobj;
-  const RGWZoneParams& zone = store->svc()->zone->get_zone_params();
-
   const auto& ids = info.group_ids;
   for (auto id = ids.lower_bound(marker); id != ids.end(); ++id) {
     if (listing.groups.size() >= max_items) {
@@ -376,7 +373,7 @@ int RadosUser::list_groups(const DoutPrefixProvider* dpp, optional_yield y,
     Attrs attrs_ignored;
     ceph::real_time mtime_ignored;
     RGWObjVersionTracker objv_ignored;
-    int r = rgwrados::group::read(dpp, y, sysobj, zone, *id, info,
+    int r = rgwrados::group::read(dpp, *store->getRados(), *id, info,
                                   attrs_ignored, mtime_ignored, objv_ignored);
     if (r == -ENOENT) {
       continue;
@@ -2268,26 +2265,24 @@ int RadosStore::list_account_users(const DoutPrefixProvider* dpp,
 }
 
 int RadosStore::load_group_by_id(const DoutPrefixProvider* dpp,
-                                 optional_yield y,
+                                 optional_yield /*y*/,
                                  std::string_view id,
                                  RGWGroupInfo& info, Attrs& attrs,
                                  RGWObjVersionTracker& objv)
 {
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
   ceph::real_time mtime_ignored;
-  return rgwrados::group::read(dpp, y, *svc()->sysobj, zone, id,
+  return rgwrados::group::read(dpp, *getRados(), id,
                                info, attrs, mtime_ignored, objv);
 }
 
 int RadosStore::load_group_by_name(const DoutPrefixProvider* dpp,
-                                   optional_yield y,
+                                   optional_yield /*y*/,
                                    std::string_view account_id,
                                    std::string_view name,
                                    RGWGroupInfo& info, Attrs& attrs,
                                    RGWObjVersionTracker& objv)
 {
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
-  return rgwrados::group::read_by_name(dpp, y, *svc()->sysobj, zone, account_id,
+  return rgwrados::group::read_by_name(dpp, *getRados(), account_id,
                                        name, info, attrs, objv);
 }
 
@@ -2296,10 +2291,8 @@ int RadosStore::store_group(const DoutPrefixProvider* dpp, optional_yield y,
                             RGWObjVersionTracker& objv, bool exclusive,
                             const RGWGroupInfo* old_info)
 {
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
   ceph::real_time mtime = ceph::real_clock::now();
-  int r = rgwrados::group::write(dpp, y, *svc()->sysobj, rados, zone, info,
+  int r = rgwrados::group::write(dpp, *getRados(), info,
                                  old_info, attrs, mtime, exclusive, objv);
   if (r < 0) {
     return r;
@@ -2312,9 +2305,7 @@ int RadosStore::remove_group(const DoutPrefixProvider* dpp, optional_yield y,
                              const RGWGroupInfo& info,
                              RGWObjVersionTracker& objv)
 {
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
-  int r = rgwrados::group::remove(dpp, y, *svc()->sysobj, rados, zone, info, objv);
+  int r = rgwrados::group::remove(dpp, *getRados(), info, objv);
   if (r < 0) {
     return r;
   }
@@ -2330,86 +2321,161 @@ int RadosStore::list_group_users(const DoutPrefixProvider* dpp,
                                  uint32_t max_items,
                                  UserList& listing)
 {
-  // fetch the list of user ids from cls_user
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
-  const rgw_raw_obj& obj = rgwrados::group::get_users_obj(zone, id);
-  const std::string path_prefix; // empty
-  std::vector<std::string> ids;
-  int r = rgwrados::users::list(dpp, y, rados, obj, marker, path_prefix,
-                                max_items, ids, listing.next_marker);
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = getRados()->get_percolator_core(dpp, core);
+  if (r < 0) {
+    return r;
+  }
+  // Copy marker before clearing listing.next_marker (caller may alias them!)
+  const std::string start_marker(marker);
+  std::map<std::string, bufferlist> items;
+  r = core->run_read_txn([&](rados::percolator::Txn& txn) -> int {
+    return rgw::percolator::scan_all_prefix(
+        txn, core->pool(),
+        rgw::percolator::iam_groups::group_members_oid(id),
+        "u:", items);
+  });
   if (r < 0) {
     return r;
   }
 
-  // load the user metadata for each
-  for (auto& id : ids) {
-    rgw_user uid;
-    uid.tenant = tenant;
-    uid.id = std::move(id);
-
-    RGWUserInfo info;
-    r = ctl()->user->get_info_by_uid(dpp, uid, &info, y);
-    if (r == -ENOENT) {
+  listing.next_marker.clear();
+  std::string last_key;
+  uint32_t added = 0;
+  for (const auto& [k, v] : items) {
+    if (!start_marker.empty() && k <= start_marker) {
       continue;
     }
-    if (r < 0) {
-      return r;
+    rgw_user uid;
+    uid.tenant = tenant;
+    uid.id = v.to_str();
+
+    RGWUserInfo info;
+    int ur = ctl()->user->get_info_by_uid(dpp, uid, &info, y);
+    if (ur == -ENOENT) {
+      continue;
+    }
+    if (ur < 0) {
+      return ur;
+    }
+    if (added >= max_items) {
+      listing.next_marker = last_key;
+      break;
     }
     listing.users.push_back(std::move(info));
+    last_key = k;
+    ++added;
   }
-
   return 0;
 }
 
 int RadosStore::count_account_groups(const DoutPrefixProvider* dpp,
-                                     optional_yield y,
+                                     optional_yield /*y*/,
                                      std::string_view account_id,
                                      uint32_t& count)
 {
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
-  const rgw_raw_obj& obj = rgwrados::account::get_groups_obj(zone, account_id);
-  return rgwrados::account::resource_count(dpp, y, rados, obj, count);
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = getRados()->get_percolator_core(dpp, core);
+  if (r < 0) {
+    return r;
+  }
+  const std::string aoid =
+      rgw::percolator::iam_groups::acct_groups_oid(account_id);
+  return core->run_read_txn([&](rados::percolator::Txn& txn) -> int {
+    bufferlist cbl;
+    rgw::percolator::ReadState st = rgw::percolator::ReadState::ABSENT;
+    int tr = rgw::percolator::txn_get_state(txn, core->pool(), aoid,
+                                            "meta:count", cbl, st);
+    if (tr < 0) {
+      return tr;
+    }
+    if (st == rgw::percolator::ReadState::FOUND) {
+      try {
+        auto it = cbl.cbegin();
+        ceph::decode(count, it);
+        return 0;
+      } catch (const buffer::error&) {
+        return -EIO;
+      }
+    }
+    std::map<std::string, bufferlist> items;
+    tr = rgw::percolator::scan_all_prefix(txn, core->pool(), aoid, "item:", items);
+    if (tr < 0) {
+      return tr;
+    }
+    count = static_cast<uint32_t>(items.size());
+    return 0;
+  });
 }
 
 int RadosStore::list_account_groups(const DoutPrefixProvider* dpp,
-                                    optional_yield y,
+                                    optional_yield /*y*/,
                                     std::string_view account_id,
                                     std::string_view path_prefix,
                                     std::string_view marker,
                                     uint32_t max_items,
                                     GroupList& listing)
 {
-  // fetch the list of group ids from cls_user
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const RGWZoneParams& zone = svc()->zone->get_zone_params();
-  const rgw_raw_obj& obj = rgwrados::account::get_groups_obj(zone, account_id);
-  std::vector<std::string> ids;
-  int r = rgwrados::groups::list(dpp, y, rados, obj, marker, path_prefix,
-                                 max_items, ids, listing.next_marker);
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = getRados()->get_percolator_core(dpp, core);
   if (r < 0) {
     return r;
   }
-
-  // load the group metadata for each
-  for (auto& id : ids) {
-    RGWGroupInfo info;
-    Attrs attrs;
-    ceph::real_time mtime_ignored;
-    RGWObjVersionTracker objv;
-    r = rgwrados::group::read(dpp, y, *svc()->sysobj, zone, id,
-                              info, attrs, mtime_ignored, objv);
-    if (r == -ENOENT) {
-      continue;
+  const std::string aoid =
+      rgw::percolator::iam_groups::acct_groups_oid(account_id);
+  // Copy marker before clearing listing.next_marker (caller may alias them!)
+  const std::string start_marker(marker);
+  const size_t initial_groups = listing.groups.size();
+  return core->run_read_txn([&](rados::percolator::Txn& txn) -> int {
+    listing.groups.resize(initial_groups);
+    listing.next_marker.clear();
+    std::map<std::string, bufferlist> items;
+    int tr = rgw::percolator::scan_all_prefix(txn, core->pool(), aoid, "item:", items);
+    if (tr < 0) {
+      return tr;
     }
-    if (r < 0) {
-      return r;
+    std::string last_key;
+    uint32_t added = 0;
+    for (const auto& [k, v] : items) {
+      if (!start_marker.empty() && k <= start_marker) {
+        continue;
+      }
+      const std::string gid = v.to_str();
+      bufferlist gbl;
+      rgw::percolator::ReadState gst = rgw::percolator::ReadState::ABSENT;
+      tr = rgw::percolator::txn_get_state(
+          txn, core->pool(),
+          rgw::percolator::iam_groups::group_info_oid(gid),
+          "info", gbl, gst);
+      if (tr < 0) {
+        return tr;
+      }
+      if (gst != rgw::percolator::ReadState::FOUND) {
+        continue;
+      }
+      RGWGroupInfo info;
+      try {
+        rgw::percolator::iam_groups::PercolatorGroupRecord rec;
+        auto it = gbl.cbegin();
+        decode(rec, it);
+        auto iit = rec.info_bl.cbegin();
+        decode(info, iit);
+      } catch (const buffer::error&) {
+        return -EIO;
+      }
+      if (!path_prefix.empty() && !info.path.starts_with(path_prefix)) {
+        continue;
+      }
+      if (added >= max_items) {
+        listing.next_marker = last_key;
+        break;
+      }
+      listing.groups.push_back(std::move(info));
+      last_key = k;
+      ++added;
     }
-    listing.groups.push_back(std::move(info));
-  }
-
-  return 0;
+    return 0;
+  });
 }
 
 std::unique_ptr<Object> RadosStore::get_object(const rgw_obj_key& k)

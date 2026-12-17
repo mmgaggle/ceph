@@ -779,6 +779,30 @@ options:
   - client
   see_also:
   - osd_percolator_max_txn_age
+- name: osd_percolator_legacy_lock_fallback
+  type: bool
+  level: advanced
+  desc: Fall back to normal OMAP when reading Percolator lock keys
+  long_desc: When true, cls_percolator::read_lock checks both ephemeral OMAP
+    and normal OMAP for lock keys (in a single combined lookup on read-only
+    conflict checks) to support rolling upgrades from OSDs that stored locks in
+    normal OMAP. Set false on fresh or fully upgraded clusters so unlocked
+    objects short-circuit in O(1) on an empty ephemeral_omap_root without
+    touching the primary OMAP tree.
+  default: true
+  services:
+  - osd
+- name: osd_percolator_async_commit_max_lock_bytes
+  type: uint
+  level: advanced
+  desc: Maximum encoded KV bytes for an Async Commit primary lock record (0 = unlimited)
+  long_desc: Caps the serialized primary lock key+value size written under
+    TiKV-style Async Commit so ephemeral OMAP entries stay comfortably below
+    Crimson SeaStore's single-KV leaf limit (2,046 bytes on 8 KiB ephemeral
+    leaves). Prewrites exceeding this cap fall back cleanly to classic 2PC.
+  default: 1792
+  services:
+  - osd
 - name: osd_agent_max_ops
   type: int
   level: advanced

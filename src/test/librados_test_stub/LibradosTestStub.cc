@@ -1610,6 +1610,13 @@ int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *
   return 0;
 }
 
+int cls_get_config_bool(cls_method_context_t hctx, const char *key, bool *val) {
+  if (val) {
+    *val = false;
+  }
+  return 0;
+}
+
 void cls_get_pg_interval(cls_method_context_t hctx,
                          int64_t *pool,
                          uint32_t *pg_seed,

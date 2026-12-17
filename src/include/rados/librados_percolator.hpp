@@ -77,6 +77,12 @@ struct ClientConfig {
   bool enable_async_commit = true;
   bool enable_one_pc = true;
   bool auto_sync_after_fallback = true;
+  // TiDB 5.0-style Async Commit secondary caps: fall back transparently to
+  // classic 2PC when the transaction exceeds either limit so the primary L:
+  // lock stays small and fits within Crimson SeaStore's 8 KiB ephemeral leaf
+  // single-KV limit (2,046 bytes). 0 disables the corresponding limit.
+  uint32_t async_commit_max_keys = 256;
+  uint32_t async_commit_max_secondaries_bytes = 1408;
 
   // Asynchronous submission (Client::run_async(), snapshot_get_async(),
   // snapshot_scan_async()). Requests run on a pool of at most `async_threads`

@@ -692,6 +692,13 @@ int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *
   return 0;
 }
 
+int cls_get_config_bool(cls_method_context_t hctx, const char *key, bool *val)
+{
+  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  *val = ctx->pg->get_cct()->_conf.get_val<bool>(key);
+  return 0;
+}
+
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)
 {
   PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;

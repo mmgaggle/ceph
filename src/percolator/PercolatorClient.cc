@@ -1422,7 +1422,26 @@ struct Txn::Impl {
     const bool try_1pc = single_obj && allow_one_pc_;
     // Single-object transactions with 1PC disabled use classic 2PC (Async Commit
     // provides no benefit with zero secondaries and avoids ambiguous primary-only locks).
-    const bool try_async = (!single_obj) && use_async_commit_;
+    // TiDB 5.0-style Async Commit cap: fall back to classic 2PC when the
+    // transaction exceeds async_commit_max_keys or async_commit_max_secondaries_bytes
+    // so the primary L: lock stays bounded below SeaStore's ephemeral leaf KV limit.
+    bool async_within_cap = true;
+    if ((!single_obj) && use_async_commit_) {
+      if (client_->cfg_.async_commit_max_keys > 0 &&
+          secondaries.size() + 1 > client_->cfg_.async_commit_max_keys) {
+        async_within_cap = false;
+      } else if (client_->cfg_.async_commit_max_secondaries_bytes > 0) {
+        size_t sec_bytes = 0;
+        for (const auto& s : secondaries) {
+          sec_bytes += 12 + s.pool.size() + s.oid.size() + s.key.size();
+          if (sec_bytes > client_->cfg_.async_commit_max_secondaries_bytes) {
+            async_within_cap = false;
+            break;
+          }
+        }
+      }
+    }
+    const bool try_async = (!single_obj) && use_async_commit_ && async_within_cap;
 
     // Reserve a contiguous TSO batch [base, base + K) for max_commit_ts whenever
     // attempting 1PC or Async Commit, and sample prewrite_ts so lock TTL starts

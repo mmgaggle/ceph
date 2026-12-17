@@ -585,6 +585,12 @@ int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *
   return 0;
 }
 
+int cls_get_config_bool(cls_method_context_t hctx, const char *key, bool *val)
+{
+  *val = crimson::common::local_conf().get_val<bool>(key);
+  return 0;
+}
+
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)
 {
   return reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->get_object_info();

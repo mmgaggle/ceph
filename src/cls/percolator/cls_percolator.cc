@@ -301,22 +301,48 @@ std::string dir_omap_key(const std::string& key) {
 }
 
 int read_lock(cls_method_context_t hctx, const std::string& key,
-              LockRecord& out_lock, bool& exists) {
+              LockRecord& out_lock, bool& exists, bool need_origin = false) {
   const std::string lkey = lock_omap_key(key);
+  bool legacy_fallback = true;
+  (void)cls_get_config_bool(hctx, "osd_percolator_legacy_lock_fallback",
+                            &legacy_fallback);
   bufferlist bl;
   bool from_normal = false;
-  int r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
-                                    CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
-  if (r == -ENOENT || r == -ENODATA) {
-    // Fallback for rolling upgrades (pre-existing L: locks written to normal
-    // OMAP before upgrading) and direct raw omap_set callers.
+  int r = 0;
+  if (!legacy_fallback) {
+    // Ephemeral-only fast path: unlocked objects short-circuit in O(1) on a
+    // null ephemeral_omap_root (SeaStore) or absent FLAG_EPHEMERAL_OMAP
+    // (BlueStore) without touching the primary OMAP tree.
     r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
-                                  CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+                                  CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
     if (r == -ENOENT || r == -ENODATA) {
       exists = false;
       return 0;
     }
-    from_normal = true;
+  } else if (!need_origin) {
+    // Rolling-upgrade read-only path: query ephemeral + normal OMAP in a single
+    // object-store lookup (OMAP_FLAG_ALL = 0) so unlocked keys do not incur a
+    // second READ transaction while still seeing pre-upgrade or raw omap_set
+    // L: entries.
+    r = cls_cxx_map_get_val_flags(hctx, lkey, &bl, 0);
+    if (r == -ENOENT || r == -ENODATA) {
+      exists = false;
+      return 0;
+    }
+  } else {
+    // Mutation path needing to preserve lock origin so write_lock()/remove_lock()
+    // targets the same OMAP space as the existing lock.
+    r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
+                                  CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
+    if (r == -ENOENT || r == -ENODATA) {
+      r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+      if (r == -ENOENT || r == -ENODATA) {
+        exists = false;
+        return 0;
+      }
+      from_normal = true;
+    }
   }
   if (r < 0) return r;
   if (!wire::decode_full(bl, out_lock)) {
@@ -415,12 +441,35 @@ int read_dir_marker(cls_method_context_t hctx, const std::string& key,
   return 0;
 }
 
+// Accumulates normal-OMAP mutations (W:, K:, D:, R:) so each class method
+// flushes them in a single CEPH_OSD_OP_OMAPSETVALS op instead of separate
+// per-key set_val ops.
+struct NormalOmapBatch {
+  std::map<std::string, bufferlist> sets;
+
+  void put(std::string key, bufferlist val) {
+    sets.insert_or_assign(std::move(key), std::move(val));
+  }
+
+  int flush(cls_method_context_t hctx) {
+    if (sets.empty()) return 0;
+    int r = cls_cxx_map_set_vals(hctx, &sets);
+    sets.clear();
+    return r;
+  }
+};
+
 int write_dir_marker(cls_method_context_t hctx, const std::string& key,
-                     uint64_t latest_data_cts) {
+                     uint64_t latest_data_cts,
+                     NormalOmapBatch* batch = nullptr) {
   DirMarker dm;
   dm.latest_data_cts = latest_data_cts;
   bufferlist bl;
   dm.encode(bl);
+  if (batch) {
+    batch->put(dir_omap_key(key), std::move(bl));
+    return 0;
+  }
   return cls_cxx_map_set_val(hctx, dir_omap_key(key), &bl);
 }
 
@@ -432,26 +481,37 @@ int write_dir_marker(cls_method_context_t hctx, const std::string& key,
 // op, so this relies on an op storing at most one new record per key (every
 // method rejects duplicate keys).
 int put_write_at(cls_method_context_t hctx, const std::string& key,
-                 uint64_t ts, const WriteRecord& w, bool in_place = false) {
+                 uint64_t ts, const WriteRecord& w, bool in_place = false,
+                 NormalOmapBatch* batch = nullptr) {
+  NormalOmapBatch local;
+  NormalOmapBatch* target = batch ? batch : &local;
+
   bufferlist bl;
   w.encode(bl);
-  int r = cls_cxx_map_set_val(hctx, write_omap_key(key, ts), &bl);
-  if (r < 0 || in_place) return r;
-  if (is_data_write(w.write_type)) {
-    // The data versions of a key are committed in increasing commit_ts order:
-    // each one held the key's lock or, for 1PC, passed the write-conflict
-    // check against all earlier ones. So this one is now the newest.
-    return write_dir_marker(hctx, key, ts);
+  target->put(write_omap_key(key, ts), std::move(bl));
+
+  if (!in_place) {
+    if (is_data_write(w.write_type)) {
+      // The data versions of a key are committed in increasing commit_ts order:
+      // each one held the key's lock or, for 1PC, passed the write-conflict
+      // check against all earlier ones. So this one is now the newest.
+      int r = write_dir_marker(hctx, key, ts, target);
+      if (r < 0) return r;
+    } else {
+      // ROLLBACK and LOCK records do not change which data version is the newest;
+      // only make sure the key is listed.
+      bufferlist cur;
+      int r = cls_cxx_map_get_val_flags(hctx, dir_omap_key(key), &cur,
+                                        CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+      if (r == -ENOENT || r == -ENODATA) {
+        r = write_dir_marker(hctx, key, 0, target);
+        if (r < 0) return r;
+      } else if (r < 0) {
+        return r;
+      }
+    }
   }
-  // ROLLBACK and LOCK records do not change which data version is the newest;
-  // only make sure the key is listed.
-  bufferlist cur;
-  r = cls_cxx_map_get_val_flags(hctx, dir_omap_key(key), &cur,
-                                CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
-  if (r == -ENOENT || r == -ENODATA) {
-    return write_dir_marker(hctx, key, 0);
-  }
-  return (r < 0) ? r : 0;
+  return batch ? 0 : local.flush(hctx);
 }
 
 // Stream writes in descending commit_ts order starting strictly after `start_after`.
@@ -850,7 +910,8 @@ bool lock_type_known(const LockRecord& lk) {
 int do_rollback_key(cls_method_context_t hctx, const std::string& key,
                     uint64_t start_ts, uint8_t& out_status,
                     uint64_t& out_existing_commit_ts,
-                    bool skip_txn_lookup = false) {
+                    bool skip_txn_lookup = false,
+                    NormalOmapBatch* batch = nullptr) {
   out_status = STATUS_OK;
   out_existing_commit_ts = 0;
 
@@ -869,7 +930,7 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
 
   LockRecord lk;
   bool has_lock = false;
-  r = read_lock(hctx, key, lk, has_lock);
+  r = read_lock(hctx, key, lk, has_lock, /*need_origin=*/true);
   if (r < 0) return r;
   if (has_lock && lk.start_ts == start_ts) {
     if (!lock_type_known(lk)) return -EIO; // not ours to interpret
@@ -894,7 +955,7 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
     if (at_ts.write_type != WRITE_ROLLBACK) {
       if (!at_ts.overlapped_rollback) {
         at_ts.overlapped_rollback = true;
-        return put_write_at(hctx, key, start_ts, at_ts, /*in_place=*/true);
+        return put_write_at(hctx, key, start_ts, at_ts, /*in_place=*/true, batch);
       }
       return 0;
     }
@@ -903,12 +964,13 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
   WriteRecord rb;
   rb.write_type = WRITE_ROLLBACK;
   rb.start_ts = start_ts;
-  return put_write_at(hctx, key, start_ts, rb);
+  return put_write_at(hctx, key, start_ts, rb, /*in_place=*/false, batch);
 }
 
 // Single-key commit applying an already-validated LockRecord.
 int apply_commit_locked_key(cls_method_context_t hctx, const std::string& key,
-                            const LockRecord& lk, uint64_t start_ts, uint64_t commit_ts) {
+                            const LockRecord& lk, uint64_t start_ts, uint64_t commit_ts,
+                            NormalOmapBatch* batch = nullptr) {
   if (!lock_type_known(lk)) return -EIO;
   bool overlap = false;
   WriteRecord existing;
@@ -934,18 +996,19 @@ int apply_commit_locked_key(cls_method_context_t hctx, const std::string& key,
   }
   w.start_ts = start_ts;
   w.overlapped_rollback = overlap;
-  return put_write_at(hctx, key, commit_ts, w);
+  return put_write_at(hctx, key, commit_ts, w, /*in_place=*/false, batch);
 }
 
 int do_commit_key(cls_method_context_t hctx, const std::string& key,
                   uint64_t start_ts, uint64_t commit_ts,
-                  uint8_t& out_status, uint64_t& out_commit_ts) {
+                  uint8_t& out_status, uint64_t& out_commit_ts,
+                  NormalOmapBatch* batch = nullptr) {
   out_status = STATUS_OK;
   out_commit_ts = commit_ts;
 
   LockRecord lk;
   bool has_lock = false;
-  int r = read_lock(hctx, key, lk, has_lock);
+  int r = read_lock(hctx, key, lk, has_lock, /*need_origin=*/true);
   if (r < 0) return r;
 
   if (!has_lock || lk.start_ts != start_ts) {
@@ -972,7 +1035,7 @@ int do_commit_key(cls_method_context_t hctx, const std::string& key,
     return 0;
   }
 
-  r = apply_commit_locked_key(hctx, key, lk, start_ts, commit_ts);
+  r = apply_commit_locked_key(hctx, key, lk, start_ts, commit_ts, batch);
   if (r < 0) return r;
   cm_update_max_ts(hctx, commit_ts);
   return 0;
@@ -1108,13 +1171,14 @@ int rollback_group(cls_method_context_t hctx, const std::string& key, uint64_t s
   }
   out_status = STATUS_OK;
   out_existing_commit_ts = 0;
+  NormalOmapBatch batch;
   for (const auto& k : keys) {
     uint8_t st = STATUS_OK;
     uint64_t cts = 0;
-    r = do_rollback_key(hctx, k, start_ts, st, cts, /*skip_txn_lookup=*/true);
+    r = do_rollback_key(hctx, k, start_ts, st, cts, /*skip_txn_lookup=*/true, &batch);
     if (r < 0) return r;
   }
-  return 0;
+  return batch.flush(hctx);
 }
 
 // do_commit_key() on `key` and the rest of its group: every lock's
@@ -1138,16 +1202,17 @@ int commit_group(cls_method_context_t hctx, const std::string& key, uint64_t sta
       }
     }
   }
-  r = do_commit_key(hctx, key, start_ts, commit_ts, out_status, out_commit_ts);
+  NormalOmapBatch batch;
+  r = do_commit_key(hctx, key, start_ts, commit_ts, out_status, out_commit_ts, &batch);
   if (r < 0) return r;
   if (out_status != STATUS_OK) return 0;
   for (size_t i = 1; i < keys.size(); ++i) {
     uint8_t st = STATUS_OK;
     uint64_t cts = commit_ts;
-    r = do_commit_key(hctx, keys[i], start_ts, commit_ts, st, cts);
+    r = do_commit_key(hctx, keys[i], start_ts, commit_ts, st, cts, &batch);
     if (r < 0) return r;
   }
-  return 0;
+  return batch.flush(hctx);
 }
 
 // ---- Class Method Implementations ----
@@ -1904,8 +1969,52 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     reply.fell_back_2pc = true;
   }
 
+  // Cap the serialized Async Commit primary L: lock KV size so ephemeral OMAP
+  // entries stay below Crimson SeaStore's single-KV leaf limit (2,046 B on
+  // 8 KiB ephemeral leaves). Oversized primary locks fall back cleanly to 2PC.
+  if (do_async && !op.secondaries.empty() && local_oid == op.primary.oid) {
+    uint64_t max_lock_bytes = 0;
+    cls_get_config_uint64(hctx, "osd_percolator_async_commit_max_lock_bytes",
+                          &max_lock_bytes);
+    if (max_lock_bytes > 0) {
+      for (const auto& mut : op.mutations) {
+        if (mut.key != op.primary.key) continue;
+        LockRecord probe;
+        probe.primary = op.primary;
+        probe.start_ts = op.start_ts;
+        probe.ttl_ms = clamped_ttl_ms;
+        probe.lock_type = stored_lock_type(mut);
+        probe.min_commit_ts = calc_min_ts;
+        probe.use_async_commit = true;
+        probe.secondaries = op.secondaries;
+        if (mut.lock_type == LOCK_SEQ_APPEND) {
+          probe.seq_role = SEQ_HEAD;
+          probe.seq_first = seq_first.at(mut.key);
+          probe.seq_count = static_cast<uint32_t>(mut.seq_entries.size());
+          probe.seq_prefix = mut.seq_prefix;
+        }
+        if (probe.lock_type == LOCK_PUT) {
+          const bufferlist& val = value_of(mut);
+          if (val.length() <= kShortValueLimit) {
+            probe.has_short_value = true;
+            probe.short_value = val;
+          }
+        }
+        bufferlist probe_bl;
+        probe.encode(probe_bl);
+        const uint64_t kv_bytes = lock_omap_key(mut.key).size() + probe_bl.length();
+        if (kv_bytes > max_lock_bytes) {
+          do_async = false;
+          reply.fell_back_2pc = true;
+        }
+        break;
+      }
+    }
+  }
+
   // Phase C: Apply 1PC direct commit OR write locks + data.
   // A first append writes its log's registry record (in both branches).
+  NormalOmapBatch normal_batch;
   for (const auto& key : new_registries) {
     const auto it = std::find_if(op.mutations.begin(), op.mutations.end(),
                                  [&](const PrewriteMutation& m) { return m.key == key; });
@@ -1914,8 +2023,7 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     reg.trim_key = it->seq_trim_key;
     bufferlist rbl;
     reg.encode(rbl);
-    int r = cls_cxx_map_set_val(hctx, registry_omap_key(key), &rbl);
-    if (r < 0) return r;
+    normal_batch.put(registry_omap_key(key), std::move(rbl));
   }
   if (do_1pc) {
     const uint64_t commit_ts = calc_min_ts;
@@ -1941,14 +2049,12 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
           w.short_value = val;
         } else {
           w.has_short_value = false;
-          bufferlist vcopy = val;
-          r = cls_cxx_map_set_val(hctx, data_omap_key(key, op.start_ts), &vcopy);
-          if (r < 0) return r;
+          normal_batch.put(data_omap_key(key, op.start_ts), val);
         }
       }
       w.start_ts = op.start_ts;
       w.overlapped_rollback = overlap;
-      return put_write_at(hctx, key, commit_ts, w);
+      return put_write_at(hctx, key, commit_ts, w, /*in_place=*/false, &normal_batch);
     };
     for (const auto& mut : op.mutations) {
       int r = write_1pc(mut.key, stored_lock_type(mut), value_of(mut));
@@ -1960,6 +2066,10 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
           if (r < 0) return r;
         }
       }
+    }
+    {
+      int r = normal_batch.flush(hctx);
+      if (r < 0) return r;
     }
     cm_update_max_ts(hctx, commit_ts);
     reply.status = STATUS_ONE_PC_COMMITTED;
@@ -1997,9 +2107,7 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         lk.short_value = val;
       } else {
         lk.has_short_value = false;
-        bufferlist vcopy = val;
-        int dr = cls_cxx_map_set_val(hctx, data_omap_key(key, op.start_ts), &vcopy);
-        if (dr < 0) return dr;
+        normal_batch.put(data_omap_key(key, op.start_ts), val);
       }
     }
     return write_lock(hctx, key, lk);
@@ -2025,6 +2133,10 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         if (lr < 0) return lr;
       }
     }
+  }
+  {
+    int r = normal_batch.flush(hctx);
+    if (r < 0) return r;
   }
 
   if (do_async) {
@@ -2071,7 +2183,7 @@ int cls_percolator_commit(cls_method_context_t hctx, bufferlist* in, bufferlist*
   for (const auto& k : all_keys) {
     LockRecord lk;
     bool has_lk = false;
-    int r = read_lock(hctx, k, lk, has_lk);
+    int r = read_lock(hctx, k, lk, has_lk, /*need_origin=*/true);
     if (r < 0) return r;
     if (has_lk && lk.start_ts == op.start_ts) {
       locked_keys.emplace_back(k, std::move(lk));
@@ -2112,8 +2224,13 @@ int cls_percolator_commit(cls_method_context_t hctx, bufferlist* in, bufferlist*
   reply.commit_ts = effective_commit_ts;
 
   // Phase B: Commit all locked keys atomically using unified effective_commit_ts.
+  NormalOmapBatch normal_batch;
   for (const auto& [k, lk] : locked_keys) {
-    int r = apply_commit_locked_key(hctx, k, lk, op.start_ts, effective_commit_ts);
+    int r = apply_commit_locked_key(hctx, k, lk, op.start_ts, effective_commit_ts, &normal_batch);
+    if (r < 0) return r;
+  }
+  {
+    int r = normal_batch.flush(hctx);
     if (r < 0) return r;
   }
   if (!locked_keys.empty()) {
@@ -2165,10 +2282,16 @@ int cls_percolator_rollback(cls_method_context_t hctx, bufferlist* in, bufferlis
   }
 
   // Phase B: Roll back all keys atomically (skip redundant second txn scan).
+  NormalOmapBatch normal_batch;
   for (const auto& k : all_keys) {
     uint8_t st = STATUS_OK;
     uint64_t existing_cts = 0;
-    int r = do_rollback_key(hctx, k, op.start_ts, st, existing_cts, /*skip_txn_lookup=*/true);
+    int r = do_rollback_key(hctx, k, op.start_ts, st, existing_cts,
+                            /*skip_txn_lookup=*/true, &normal_batch);
+    if (r < 0) return r;
+  }
+  {
+    int r = normal_batch.flush(hctx);
     if (r < 0) return r;
   }
   reply.encode(*out);
@@ -2362,7 +2485,7 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
 
   LockRecord lk;
   bool has_lk = false;
-  int r = read_lock(hctx, op.key, lk, has_lk);
+  int r = read_lock(hctx, op.key, lk, has_lk, /*need_origin=*/true);
   if (r < 0) return r;
 
   if (has_lk && lk.start_ts == op.start_ts) {

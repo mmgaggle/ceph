@@ -1625,10 +1625,14 @@ int test_lock_ttl_clocks(Client& cli, librados::IoCtx& ioctx, const std::string&
 
 // T15: check_txn_status is a write-class call, so its reply is stored in the PG
 // log. It must stay small however many secondaries an Async Commit lock lists;
-// those are read with get_lock.
+// those are read with get_lock. Oversized secondary lists fall back cleanly to
+// classic 2PC on both the OSD and PercolatorClient so ephemeral OMAP lock
+// entries stay below SeaStore's single-KV leaf limit.
 int test_async_status_reply_size(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
   const std::string oid = "t15.async.prim";
-  constexpr size_t kSecondaries = 1000;
+  // 24 secondaries (~1 KiB serialized, >15x larger than the <= 64 B reply cap)
+  // stays within osd_percolator_async_commit_max_lock_bytes (1,792 B default).
+  constexpr size_t kSecondaries = 24;
   {
     std::unique_ptr<Txn> t;
     CHECK(cli.begin(t) == 0 && t->put_str(pool, oid, "k", "seed") == 0 && t->commit() == 0,
@@ -1699,8 +1703,67 @@ int test_async_status_reply_size(Client& cli, librados::IoCtx& ioctx, const std:
   CHECK(cli.snapshot_get(pool, oid, "k", v, found) == 0 && found && v.to_str() == "seed",
         "Async Commit recovery via get_lock");
 
+  // OSD-side cap: an oversized raw Async Commit prewrite (1,000 secondaries)
+  // must fall back cleanly to 2PC instead of writing an oversized lock KV.
+  {
+    uint64_t sts2 = 0, max_ts2 = 0;
+    uint32_t cnt2 = 0;
+    CHECK(cli.tso_client()->alloc_ts(sts2) == 0, "alloc sts2");
+    CHECK(cli.tso_client()->alloc_ts_batch(16, max_ts2, cnt2) == 0, "alloc max_ts2");
+    max_ts2 += cnt2 - 1;
+
+    wire_cls::PrewriteOp big = p;
+    big.secondaries.clear();
+    for (size_t i = 0; i < 1000; ++i) {
+      big.secondaries.push_back(wire_cls::KeyRef{pool, "t15.async.sec", "big" + std::to_string(i)});
+    }
+    big.start_ts = sts2;
+    big.min_commit_ts = sts2 + 1;
+    big.max_commit_ts = max_ts2;
+    wire_cls::PrewriteReply big_pr;
+    CHECK(raw_cls_write(ioctx, oid, wire_cls::method::prewrite, big, big_pr) == 0 &&
+          big_pr.status == wire_cls::STATUS_OK && big_pr.fell_back_2pc,
+          "oversized Async Commit prewrite must fall back to 2PC");
+
+    wire_cls::GetLockOp big_gl;
+    big_gl.key = "k";
+    big_gl.start_ts = sts2;
+    wire_cls::GetLockReply big_glr;
+    CHECK(raw_cls_read(ioctx, oid, wire_cls::method::get_lock, big_gl, big_glr) == 0 &&
+          big_glr.status == wire_cls::STATUS_FOUND && !big_glr.lock.use_async_commit &&
+          big_glr.lock.secondaries.empty(),
+          "2PC fallback lock must not embed secondaries");
+
+    wire_cls::RollbackOp rb;
+    rb.keys = {"k"};
+    rb.start_ts = sts2;
+    wire_cls::RollbackReply rbr;
+    CHECK(raw_cls_write(ioctx, oid, wire_cls::method::rollback, rb, rbr) == 0 &&
+          rbr.status == wire_cls::STATUS_OK, "rollback 2PC fallback lock");
+  }
+
+  // Client-side cap: a multi-object transaction exceeding
+  // async_commit_max_secondaries_bytes commits cleanly via classic 2PC.
+  {
+    const std::string oid_a = "t15.cap.a";
+    const std::string oid_b = "t15.cap.b";
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin large txn");
+    CHECK(t->put_str(pool, oid_a, "p", "pv") == 0, "put primary");
+    for (size_t i = 0; i < 64; ++i) {
+      CHECK(t->put_str(pool, oid_b, "sec_key_" + std::to_string(i), "v" + std::to_string(i)) == 0,
+            "put secondary");
+    }
+    CHECK(t->commit() == 0, "commit large multi-object txn via 2PC cap");
+    CHECK(!t->stats().used_async_commit && !t->stats().used_one_pc,
+          "large txn must use 2PC rather than Async Commit");
+    CHECK(cli.snapshot_get(pool, oid_b, "sec_key_63", v, found) == 0 && found &&
+          v.to_str() == "v63", "verify 2PC-capped key");
+  }
+
   std::cout << "  PASS T15: check_txn_status reply stays " << out.length()
-            << " bytes with " << kSecondaries << " secondaries; get_lock returns them\n";
+            << " bytes with " << kSecondaries
+            << " secondaries; get_lock returns them; oversized Async Commit falls back to 2PC\n";
   return 0;
 }
 

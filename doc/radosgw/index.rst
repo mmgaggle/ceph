@@ -112,3 +112,4 @@ Other
    Share over SMB <smb>
    Full Object Deduplication <s3_objects_dedup>
    S3 Vectors <s3vectors>
+   RGW Embedded TSO and Shared Percolator Runtime <percolator-core>

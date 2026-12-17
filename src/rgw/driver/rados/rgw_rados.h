@@ -65,6 +65,7 @@ struct RGWZoneParams;
 class RGWReshard;
 class RGWReshardWait;
 namespace rgw { class SiteConfig; }
+namespace rgw::percolator { class Core; }
 
 struct get_obj_data;
 
@@ -491,6 +492,9 @@ protected:
 
   RGWIndexCompletionManager *index_completion_manager{nullptr};
 
+  std::mutex percolator_core_mutex;
+  std::shared_ptr<rgw::percolator::Core> percolator_core;
+
   bool use_cache{false};
   bool use_gc{true};
   bool use_datacache{false};
@@ -612,7 +616,7 @@ public:
   RGWReshard* reshard{nullptr};
   std::shared_ptr<RGWReshardWait> reshard_wait;
 
-  virtual ~RGWRados() = default;
+  virtual ~RGWRados();
 
   tombstone_cache_t *get_tombstone_cache() {
     return obj_tombstone_cache;
@@ -1841,6 +1845,12 @@ public:
   uint64_t instance_id();
 
   librados::Rados* get_rados_handle();
+
+  // Returns the shared per-RGWRados Percolator + embedded TSO runtime.
+  // Fails closed (-ERR_SERVICE_UNAVAILABLE) if the coordination pool or
+  // Percolator runtime cannot be initialized.
+  int get_percolator_core(const DoutPrefixProvider* dpp,
+                          std::shared_ptr<rgw::percolator::Core>& out_core);
 
   int delete_tail_obj_aio(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj,
                           const std::string& tag, std::list<librados::AioCompletion *>& handles);

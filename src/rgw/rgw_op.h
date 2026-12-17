@@ -2122,7 +2122,6 @@ protected:
   std::string etag;
   std::string version_id;
   bufferlist data;
-  std::unique_ptr<rgw::sal::MPSerializer> serializer;
   jspan_ptr multipart_trace;
   ceph::real_time upload_time;
   std::unique_ptr<rgw::sal::Notification> res;
@@ -2140,8 +2139,6 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
-  bool check_previously_completed(const RGWMultiCompleteUpload* parts);
-  void complete() override;
 
   virtual int get_params(optional_yield y) = 0;
   virtual int verify_encryption(std::map<std::string, bufferlist>& attrs,

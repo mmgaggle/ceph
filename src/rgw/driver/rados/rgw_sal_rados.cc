@@ -15,8 +15,11 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <string_view>
 #include <shared_mutex>
+#include <utility>
 
 #include <unistd.h>
 
@@ -50,6 +53,8 @@
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
 #include "rgw_oidc_provider.h"
+#include "rgw_percolator_core.h"
+#include "rgw_percolator_mpu.h"
 #include "rgw_rados.h"
 #include "rgw_rest_bucket.h"
 #include "rgw_rest_config.h"
@@ -3451,9 +3456,9 @@ int RadosObject::chown(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-std::unique_ptr<MPSerializer> RadosObject::get_serializer(const DoutPrefixProvider *dpp, optional_yield y, const std::string& lock_name)
+std::unique_ptr<MPSerializer> RadosObject::get_serializer(const DoutPrefixProvider*, optional_yield, const std::string&)
 {
-  return std::make_unique<MPRadosSerializer>(dpp, y, store, this, lock_name);
+  return std::make_unique<NoopMPSerializer>();
 }
 
 int RadosObject::transition(Bucket* bucket,
@@ -4237,63 +4242,29 @@ int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
           }
         }
       }
-      cleanup_part_history(dpp, y, part, remove_objs, part_prefixes);
+      collect_part_history(dpp, part->info.num, part->get_manifest(),
+                           part->get_past_prefixes(), remove_objs, chain,
+                           part_prefixes);
     }
   } while (truncated);
 
-  if (store->getRados()->get_gc() == nullptr) {
-    //Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
-    store->getRados()->delete_objs_inline(dpp, chain, mp_obj.get_upload_id(), y);
-  } else {
-    /* use upload id as tag and do it synchronously */
-    auto [ret, leftover_chain] = store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
-    if (ret < 0 && leftover_chain) {
-      ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << ret << dendl;
-      if (ret == -ENOENT) {
-        return -ERR_NO_SUCH_UPLOAD;
-      }
-      //Delete objects inline if send chain to gc fails
-      store->getRados()->delete_objs_inline(dpp, *leftover_chain, mp_obj.get_upload_id(), y);
-    }
-  }
-  return 0;
+  return gc_or_delete_chain(dpp, y, chain);
 }
 
-int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
-                                               optional_yield y,
-                                               RadosMultipartPart *part,
-                                               list<rgw_obj_index_key>& remove_objs,
-                                               boost::container::flat_set<std::string>& processed_prefixes)
+int RadosMultipartUpload::gc_or_delete_chain(const DoutPrefixProvider* dpp,
+                                             optional_yield y,
+                                             cls_rgw_obj_chain& chain)
 {
-  cls_rgw_obj_chain chain;
-  for (auto& ppfx : part->get_past_prefixes()) {
-    auto [it, inserted] = processed_prefixes.emplace(ppfx);
-    if (!inserted) {
-      continue; // duplicate
-    }
-
-    rgw_obj past_obj;
-    past_obj.init_ns(bucket->get_key(), ppfx + "." + std::to_string(part->info.num), mp_ns);
-    rgw_obj_index_key past_key;
-    past_obj.key.get_index_key(&past_key);
-    // Remove past upload part objects from index, too.
-    remove_objs.push_back(past_key);
-
-    RGWObjManifest manifest = part->get_manifest();
-    manifest.set_prefix(ppfx);
-    RGWObjManifest::obj_iterator miter = manifest.obj_begin(dpp);
-    for (; miter != manifest.obj_end(dpp); ++miter) {
-      rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
-      cls_rgw_obj_key part_key(raw_part_obj.oid);
-      chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
-    }
+  if (chain.empty()) {
+    return 0;
   }
   if (store->getRados()->get_gc() == nullptr) {
     // Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
     store->getRados()->delete_objs_inline(dpp, chain, mp_obj.get_upload_id(), y);
   } else {
     // use upload id as tag and do it synchronously
-    auto [ret, leftover_chain] = store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
+    auto [ret, leftover_chain] =
+        store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
     if (ret < 0 && leftover_chain) {
       ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << ret << dendl;
       if (ret == -ENOENT) {
@@ -4306,9 +4277,76 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+void RadosMultipartUpload::collect_part_history(
+    const DoutPrefixProvider* dpp,
+    uint32_t part_num,
+    const RGWObjManifest& part_manifest,
+    const std::set<std::string>& past_prefixes,
+    list<rgw_obj_index_key>& remove_objs,
+    cls_rgw_obj_chain& chain,
+    boost::container::flat_set<std::string>& seen_prefixes,
+    std::vector<std::pair<uint32_t, std::string>>* out_collected)
+{
+  for (const auto& ppfx : past_prefixes) {
+    if (!seen_prefixes.emplace(ppfx).second) {
+      continue;
+    }
+
+    rgw_obj past_obj;
+    past_obj.init_ns(bucket->get_key(), ppfx + "." + std::to_string(part_num), mp_ns);
+    rgw_obj_index_key past_key;
+    past_obj.key.get_index_key(&past_key);
+    // Remove past upload part objects from index, too.
+    remove_objs.push_back(past_key);
+
+    RGWObjManifest past_manifest = part_manifest;
+    past_manifest.set_prefix(ppfx);
+    for (auto miter = past_manifest.obj_begin(dpp);
+         miter != past_manifest.obj_end(dpp); ++miter) {
+      rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
+      cls_rgw_obj_key part_key(raw_part_obj.oid);
+      chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
+    }
+    if (out_collected) {
+      out_collected->emplace_back(part_num, ppfx);
+    }
+  }
+}
+
 
 int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct, optional_yield y)
 {
+  std::shared_ptr<rgw::percolator::Core> core;
+  int pr = store->getRados()->get_percolator_core(dpp, core);
+  if (pr < 0) {
+    ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator core unavailable for "
+                      << mp_obj.get_upload_id() << " ret=" << pr << dendl;
+    return pr;
+  }
+
+  {
+    rgw::percolator::MpuStateRecord existing;
+    pr = rgw::percolator::mpu_transition_abort(
+        *core, bucket->get_info().bucket.bucket_id, mp_obj.get_upload_id(),
+        mp_obj.get_key(), existing);
+    if (pr == -EALREADY || pr == -ERR_NO_SUCH_UPLOAD) {
+      ldpp_dout(dpp, 5) << __func__ << ": Percolator refused abort for "
+                        << rgw::percolator::mpu_state_to_str(existing.get_state())
+                        << " upload " << mp_obj.get_upload_id() << dendl;
+      return -ERR_NO_SUCH_UPLOAD;
+    }
+    if (pr == -EBUSY) {
+      ldpp_dout(dpp, 5) << __func__ << ": Percolator refused abort for COMPLETING upload "
+                        << mp_obj.get_upload_id() << dendl;
+      return -EBUSY;
+    }
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator transition_abort failed for "
+                        << mp_obj.get_upload_id() << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+
   std::unique_ptr<rgw::sal::Object> meta_obj = get_meta_obj();
   meta_obj->set_in_extra_data(true);
   meta_obj->set_hash_source(mp_obj.get_key());
@@ -4371,27 +4409,18 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
             head->get_key().get_index_key(&key);
             remove_objs.push_back(key);
 
-            cleanup_part_history(dpp, null_yield, obj_part, remove_objs, it->second);
+            collect_part_history(dpp, obj_part->info.num, obj_part->get_manifest(),
+                                 obj_part->get_past_prefixes(), remove_objs, chain,
+                                 it->second);
           }
         }
         parts_accounted_size += obj_part->info.accounted_size;
       }
     } while (truncated);
 
-    if (store->getRados()->get_gc() == nullptr) {
-      //Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
-      store->getRados()->delete_objs_inline(dpp, chain, mp_obj.get_upload_id(), y);
-    } else {
-      /* use upload id as tag and do it synchronously */
-      auto [ret, leftover_chain] = store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
-      if (ret < 0 && leftover_chain) {
-        ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << ret << dendl;
-        if (ret == -ENOENT) {
-          return -ERR_NO_SUCH_UPLOAD;
-        }
-        //Delete objects inline if send chain to gc fails
-        store->getRados()->delete_objs_inline(dpp, *leftover_chain, mp_obj.get_upload_id(), y);
-      }
+    ret = gc_or_delete_chain(dpp, y, chain);
+    if (ret < 0) {
+      return ret;
     }
 
     std::unique_ptr<rgw::sal::Object::DeleteOp> del_op = meta_obj->get_delete_op();
@@ -4433,6 +4462,14 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
   RGWObjectCtx obj_ctx(store);
   const req_context rctx{dpp, y, nullptr};
 
+  std::shared_ptr<rgw::percolator::Core> core;
+  ret = store->getRados()->get_percolator_core(dpp, core);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator core unavailable ret="
+                      << ret << dendl;
+    return ret;
+  }
+
   do {
     char buf[33];
     string tmp_obj_name;
@@ -4451,6 +4488,18 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
 
 
     const RGWBucketInfo& bucket_info = obj->get_bucket()->get_info();
+
+    int pr = rgw::percolator::mpu_init(
+        *core, bucket_info.bucket.bucket_id, upload_id, oid);
+    if (pr == -EEXIST) {
+      ret = -EEXIST;
+      continue;
+    }
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator init failed for "
+                        << upload_id << " ret=" << pr << dendl;
+      return pr;
+    }
 
     RGWRados::Object op_target(store->getRados(), bucket_info,
 			       obj_ctx, obj->get_obj());
@@ -4482,6 +4531,14 @@ int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, 
     obj_op.meta.data = &bl;
 
     ret = obj_op.write_meta(bl.length(), 0, attrs, rctx, get_trace(), false);
+    if (ret < 0) {
+      int ar = rgw::percolator::mpu_abort_unused(
+          *core, bucket_info.bucket.bucket_id, upload_id);
+      if (ar < 0) {
+        ldpp_dout(dpp, 5) << __func__ << ": WARNING: Percolator abort_unused failed for "
+                          << upload_id << " ret=" << ar << dendl;
+      }
+    }
   } while (ret == -EEXIST);
 
   return ret;
@@ -4591,6 +4648,114 @@ int RadosMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext 
   return 0;
 }
 
+namespace {
+
+bool attr_matches_tag(const rgw::sal::Attrs& attrs,
+                      const char* attr_name,
+                      const std::string& expected_tag)
+{
+  if (expected_tag.empty()) {
+    return false;
+  }
+  auto it = attrs.find(attr_name);
+  if (it == attrs.end()) {
+    return false;
+  }
+  std::string val = it->second.to_str();
+  while (!val.empty() && val.back() == '\0') {
+    val.pop_back();
+  }
+  return val == expected_tag;
+}
+
+bool head_matches_tag(const rgw::sal::Attrs& attrs,
+                      const std::string& expected_tag)
+{
+  // Prefer RGW_ATTR_TAIL_TAG (preserved across in-place metadata updates that
+  // rotate RGW_ATTR_ID_TAG); fall back to RGW_ATTR_ID_TAG.
+  return attr_matches_tag(attrs, RGW_ATTR_TAIL_TAG, expected_tag) ||
+         attr_matches_tag(attrs, RGW_ATTR_ID_TAG, expected_tag);
+}
+
+rgw::sal::MultipartUpload::prefix_map_t get_manifest_prefixes(
+    const DoutPrefixProvider* dpp,
+    const RGWObjManifest& manifest)
+{
+  rgw::sal::MultipartUpload::prefix_map_t prefixes;
+  const auto end = manifest.obj_end(dpp);
+  for (auto i = manifest.obj_begin(dpp); i != end; ++i) {
+    auto& set = prefixes[i.get_cur_part_id()];
+    if (const auto& p = i.get_cur_override_prefix(); !p.empty()) {
+      set.insert(p);
+    } else if (!manifest.get_prefix().empty()) {
+      set.insert(manifest.get_prefix());
+    }
+  }
+  return prefixes;
+}
+
+} // anonymous namespace
+
+int RadosMultipartUpload::check_completion_status(
+    const DoutPrefixProvider* dpp,
+    optional_yield y,
+    CompletionStatus& out_status)
+{
+  (void)y;
+  out_status = {};
+  std::shared_ptr<rgw::percolator::Core> core;
+  int r = store->getRados()->get_percolator_core(dpp, core);
+  if (r < 0) {
+    return r;
+  }
+  const std::string& bucket_id = bucket->get_info().bucket.bucket_id;
+  const std::string& upload_id = mp_obj.get_upload_id();
+  if (bucket_id.empty()) {
+    return 0;
+  }
+  if (upload_id.empty()) {
+    out_status.state = CompletionStatus::State::NotFound;
+    return 0;
+  }
+  rgw::percolator::MpuStateRecord rec;
+  bool found = false;
+  r = rgw::percolator::mpu_get_state(*core, bucket_id, upload_id, rec, found);
+  if (r < 0) {
+    return r;
+  }
+  if (!found) {
+    out_status.state = CompletionStatus::State::NotFound;
+    return 0;
+  }
+  switch (rec.get_state()) {
+    case rgw::percolator::MpuState::COMPLETED:
+      out_status.state = CompletionStatus::State::Completed;
+      out_status.etag = std::move(rec.etag);
+      out_status.version_id = std::move(rec.version_id);
+      out_status.size = rec.size;
+      out_status.cksum = std::move(rec.cksum);
+      break;
+    case rgw::percolator::MpuState::ABORTED:
+      out_status.state = CompletionStatus::State::Aborted;
+      break;
+    case rgw::percolator::MpuState::COMPLETING:
+      out_status.state = CompletionStatus::State::Completing;
+      out_status.etag = std::move(rec.etag);
+      out_status.version_id = std::move(rec.version_id);
+      out_status.size = rec.size;
+      out_status.cksum = std::move(rec.cksum);
+      break;
+    case rgw::percolator::MpuState::OPEN:
+      out_status.state = CompletionStatus::State::Open;
+      break;
+    case rgw::percolator::MpuState::UNKNOWN:
+    default:
+      out_status.state = CompletionStatus::State::Unknown;
+      break;
+  }
+  return 0;
+}
+
 int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
 				   optional_yield y, CephContext* cct,
 				   map<int, string>& part_etags,
@@ -4610,6 +4775,24 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   hash.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
   bool truncated;
   int ret;
+
+  std::shared_ptr<rgw::percolator::Core> core;
+  ret = store->getRados()->get_percolator_core(dpp, core);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator core unavailable for "
+                      << mp_obj.get_upload_id() << " ret=" << ret << dendl;
+    return ret;
+  }
+
+  // Defer part-history GC until we have won OPEN -> COMPLETING so a retried
+  // completion can never GC a past prefix that an earlier crashed attempt
+  // already committed to the live head object.
+  struct DeferredPartHistory {
+    uint32_t part_num = 0;
+    RGWObjManifest part_manifest;
+    std::set<std::string> past_prefixes;
+  };
+  std::vector<DeferredPartHistory> deferred_part_history;
 
   int total_parts = 0;
   int handled_parts = 0;
@@ -4741,7 +4924,10 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
 
       remove_objs.push_back(remove_key);
 
-      cleanup_part_history(dpp, y, part, remove_objs, it->second);
+      if (!part->get_past_prefixes().empty()) {
+        deferred_part_history.push_back(DeferredPartHistory{
+            part->info.num, part->get_manifest(), part->get_past_prefixes()});
+      }
 
       ofs += obj_part.size;
       accounted_size += obj_part.accounted_size;
@@ -4832,9 +5018,231 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   obj_op.meta.if_nomatch = if_nomatch;
 
   const req_context rctx{dpp, y, nullptr};
+
+  if (tag.empty()) {
+    tag = gen_rand_alphanumeric(cct, 32);
+  }
+  const std::string final_etag_str = attrs[RGW_ATTR_ETAG].to_str();
+  const std::string& bkt_id = bucket_info.bucket.bucket_id;
+  const std::string obj_name = target_obj->get_name();
+  const std::string obj_inst = target_obj->get_instance();
+
+  rgw::percolator::MpuStateRecord perc_intent;
+  perc_intent.bucket_id = bkt_id;
+  perc_intent.upload_id = mp_obj.get_upload_id();
+  perc_intent.oid = obj_name;
+  perc_intent.tag = tag;
+  perc_intent.version_id = obj_inst;
+  perc_intent.etag = final_etag_str;
+  perc_intent.size = static_cast<uint64_t>(ofs);
+  perc_intent.accounted_size = accounted_size;
+  if (auto ci = attrs.find(RGW_ATTR_CKSUM); ci != attrs.end()) {
+    try {
+      rgw::cksum::Cksum c;
+      auto it = ci->second.cbegin();
+      c.decode(it);
+      perc_intent.cksum = std::move(c);
+    } catch (const buffer::error&) {
+      // ignore malformed cksum attr
+    }
+  }
+  perc_intent.populate_selected_prefixes(
+      processed_prefixes, obj_name + "." + mp_obj.get_upload_id());
+
+  {
+    rgw::percolator::MpuStateRecord existing;
+    int pr = rgw::percolator::mpu_begin_complete(*core, perc_intent, existing);
+    if (pr == -ERR_NO_SUCH_UPLOAD) {
+      ldpp_dout(dpp, 5) << __func__ << ": Percolator refused complete for missing/ABORTED upload "
+                        << mp_obj.get_upload_id() << dendl;
+      return -ERR_NO_SUCH_UPLOAD;
+    }
+    if (pr == -EALREADY) {
+      if (!existing.etag.empty() && existing.etag == final_etag_str) {
+        ldpp_dout(dpp, 5) << __func__ << ": Percolator MPU "
+                          << mp_obj.get_upload_id()
+                          << " already COMPLETED (idempotent), etag="
+                          << existing.etag << dendl;
+        ofs = static_cast<off_t>(existing.size);
+        if (existing.accounted_size > 0) {
+          accounted_size = existing.accounted_size;
+        }
+        if (!existing.version_id.empty()) {
+          target_obj->set_instance(existing.version_id);
+        }
+        if (!existing.part_nums.empty()) {
+          existing.extract_selected_prefixes(processed_prefixes);
+        }
+        return 0;
+      }
+      return -ERR_NO_SUCH_UPLOAD;
+    }
+    if (pr == -EBUSY) {
+      // An earlier completion attempt already entered COMPLETING with
+      // (existing.tag, existing.version_id). Probe the exact target head
+      // object to see if that attempt already wrote it; if so, recover
+      // forward COMPLETING -> COMPLETED without ever writing a duplicate head
+      // or risking double-referenced parts.
+      rgw_obj recorded_head(bucket_info.bucket,
+                            rgw_obj_key(obj_name, existing.version_id));
+      RGWObjectCtx fresh_ctx(store);
+      RGWObjState* head_state = nullptr;
+      RGWObjManifest* head_manifest = nullptr;
+      int hr = store->getRados()->get_obj_state(
+          dpp, &fresh_ctx, target_obj->get_bucket()->get_info(), recorded_head,
+          &head_state, &head_manifest, /*follow_olh=*/false, y);
+      if (hr == 0 && head_state && head_state->exists &&
+          head_matches_tag(head_state->attrset, existing.tag)) {
+        ldpp_dout(dpp, 4) << __func__ << ": Percolator MPU "
+                          << mp_obj.get_upload_id()
+                          << " recovering COMPLETING -> COMPLETED from live head tag="
+                          << existing.tag << " version=" << existing.version_id << dendl;
+        rgw::percolator::MpuStateRecord rec_existing;
+        int tr = rgw::percolator::mpu_transition_complete(
+            *core, existing, /*write_obj_marker=*/true, rec_existing);
+        if (tr < 0 && tr != -EALREADY) {
+          ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator forward recovery failed for "
+                            << mp_obj.get_upload_id() << " ret=" << tr << dendl;
+          return tr;
+        }
+        // Replace processed_prefixes with the prefixes referenced by the live
+        // head manifest (and recorded intent) so cleanup_orphaned_parts()
+        // never touches any live part.
+        prefix_map_t recovered_prefixes;
+        if (head_manifest) {
+          recovered_prefixes = get_manifest_prefixes(dpp, *head_manifest);
+        }
+        if (!existing.part_nums.empty()) {
+          prefix_map_t rec_pfx;
+          existing.extract_selected_prefixes(rec_pfx);
+          for (const auto& [pnum, pset] : rec_pfx) {
+            recovered_prefixes[pnum].insert(pset.begin(), pset.end());
+          }
+        }
+        if (!recovered_prefixes.empty()) {
+          processed_prefixes = std::move(recovered_prefixes);
+        }
+
+        if (!existing.etag.empty() && existing.etag == final_etag_str) {
+          ofs = static_cast<off_t>(existing.size);
+          if (existing.accounted_size > 0) {
+            accounted_size = existing.accounted_size;
+          }
+          if (!existing.version_id.empty()) {
+            target_obj->set_instance(existing.version_id);
+          }
+          target_obj->set_attrs(head_state->attrset);
+          return 0;
+        }
+        return -ERR_NO_SUCH_UPLOAD;
+      }
+
+      ldpp_dout(dpp, 5) << __func__ << ": Percolator MPU "
+                        << mp_obj.get_upload_id()
+                        << " is COMPLETING (tag=" << existing.tag
+                        << ") and target head does not match (hr=" << hr
+                        << "); failing safe with EBUSY" << dendl;
+      return -EBUSY;
+    }
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator begin_complete failed for "
+                        << mp_obj.get_upload_id() << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+
+  // We uniquely transitioned OPEN -> COMPLETING. Prepare deferred
+  // part-history index removals and GC chain (flushed after write_meta).
+  cls_rgw_obj_chain deferred_history_chain;
+  std::vector<std::pair<uint32_t, std::string>> deferred_history_prefixes;
+  for (const auto& dh : deferred_part_history) {
+    boost::container::flat_set<std::string> seen = processed_prefixes[dh.part_num];
+    collect_part_history(dpp, dh.part_num, dh.part_manifest, dh.past_prefixes,
+                         remove_objs, deferred_history_chain, seen,
+                         &deferred_history_prefixes);
+  }
+
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
-  if (ret < 0)
+  if (ret < 0) {
+    if (!obj_op.meta.head_written_or_ambiguous) {
+      int rr = rgw::percolator::mpu_revert_completing(
+          *core, bkt_id, mp_obj.get_upload_id(), tag);
+      if (rr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << ": WARNING: Percolator revert_completing failed for "
+                          << mp_obj.get_upload_id() << " ret=" << rr << dendl;
+      }
+    }
     return ret;
+  }
+
+  // Dev fault-injection hook (reusing retired rgw_mp_lock_inject_renewal_error
+  // option) to simulate a post-head-write crash while state is COMPLETING.
+  if (int inject = cct->_conf.get_val<int64_t>("rgw_mp_lock_inject_renewal_error");
+      inject < 0) {
+    ldpp_dout(dpp, 0) << __func__ << ": injecting post-head error " << inject
+                      << " while Percolator MPU " << mp_obj.get_upload_id()
+                      << " is COMPLETING" << dendl;
+    return inject;
+  }
+
+  if (!deferred_history_chain.empty()) {
+    for (const auto& [pnum, ppfx] : deferred_history_prefixes) {
+      processed_prefixes[pnum].insert(ppfx);
+    }
+    gc_or_delete_chain(dpp, y, deferred_history_chain);
+  }
+
+  perc_intent.head_canceled = obj_op.meta.canceled;
+  {
+    rgw::percolator::MpuStateRecord existing;
+    int pr = rgw::percolator::mpu_transition_complete(
+        *core, perc_intent, /*write_obj_marker=*/!obj_op.meta.canceled, existing);
+    if (pr < 0 && pr != -EALREADY) {
+      ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator transition_complete failed for "
+                        << mp_obj.get_upload_id() << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+
+  if (obj_op.meta.canceled) {
+    // Another write of the key won the head race and write_meta() returned
+    // success after canceling our index entry. GC our unreferenced parts
+    // after confirming the live head does not reference any of them.
+    cls_rgw_obj_chain chain;
+    store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), manifest, &chain);
+    bool skip_gc = chain.empty();
+    if (!skip_gc) {
+      RGWObjectCtx fresh_ctx(store);
+      RGWObjState* cur_state = nullptr;
+      RGWObjManifest* cur_manifest = nullptr;
+      int cr = store->getRados()->get_obj_state(
+          dpp, &fresh_ctx, target_obj->get_bucket()->get_info(), target_obj->get_obj(),
+          &cur_state, &cur_manifest, /*follow_olh=*/false, y);
+      if (cr < 0) {
+        ldpp_dout(dpp, 5) << __func__ << ": failed to re-read head after canceled complete ("
+                          << cpp_strerror(-cr) << "); skipping GC of upload parts" << dendl;
+        skip_gc = true;
+      } else if (cur_state && cur_state->exists && cur_manifest) {
+        cls_rgw_obj_chain cur_chain;
+        store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), *cur_manifest, &cur_chain);
+        if (!cur_chain.empty()) {
+          std::set<std::pair<std::string_view, std::string_view>> live_objs;
+          for (const auto& o : cur_chain.objs) {
+            live_objs.emplace(o.pool, o.key.name);
+          }
+          for (const auto& o : chain.objs) {
+            if (live_objs.contains({o.pool, o.key.name})) {
+              skip_gc = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!skip_gc) {
+      gc_or_delete_chain(dpp, y, chain);
+    }
+  }
 
   return ret;
 }
@@ -4945,165 +5353,6 @@ std::unique_ptr<Writer> RadosMultipartUpload::get_writer(
 				 bucket_info, obj_ctx,
 				 obj->get_obj(), store, std::move(aio), owner,
 				 ptail_placement_rule, part_num, part_num_str, obj->get_trace());
-}
-
-MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
-                                     RadosStore* store, RadosObject* obj,
-                                     const std::string& lock_name)
-  : dpp(dpp),
-    y(y),
-    lock_state(lock_name),
-    ex(boost::asio::make_strand(store->get_io_context())),
-    timer(ex),
-    cond(ex)
-{
-  rgw_pool meta_pool;
-  rgw_raw_obj raw_obj;
-
-  obj->get_raw_obj(&raw_obj);
-  oid = raw_obj.oid;
-  store->getRados()->get_obj_data_pool(obj->get_bucket()->get_placement_rule(),
-				       obj->get_obj(), &meta_pool);
-  store->getRados()->open_pool_ctx(dpp, meta_pool, ioctx, true, true);
-}
-
-MPRadosSerializer::~MPRadosSerializer()
-{
-  // stop the renewal coroutine if unlock() wasn't called
-  stop_renewal();
-}
-
-static void renewal(const DoutPrefixProvider* dpp,
-                    rgw::sal::MPSerializer& serializer,
-                    librados::IoCtx& ioctx,
-                    const std::string& oid,
-                    rados::cls::lock::Lock lock,
-                    auto& timer,
-                    ceph::timespan dur,
-                    boost::asio::yield_context yield)
-{
-  const ceph::timespan renew_every = dur / 2;
-  lock.set_duration(dur);
-  lock.set_must_renew(true);
-
-  // run the renewal loop until canceled
-  while (yield.get_cancellation_state().cancelled() == boost::asio::cancellation_type::none) {
-    boost::system::error_code ec;
-    timer.expires_after(renew_every);
-    timer.async_wait(yield[ec]);
-    if (ec) {
-      break;
-    }
-
-    // for renewal testing, inject an error from lock renewal
-    ceph_assert(dpp->get_cct());
-    int ret = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_renewal_error");
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "MPSerializer lock renewal on "
-          << oid << " failed with injected error " << ret << dendl;
-      serializer.clear_locked();
-      return;
-    }
-
-    librados::ObjectWriteOperation op;
-    op.assert_exists();
-    lock.lock_exclusive(&op);
-    ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), yield);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: MPSerializer lock renewal on "
-          << oid << " failed with " << ret << ". If this upload completes, "
-          "a racing request may overwrite and corrupt it." << dendl;
-      serializer.clear_locked();
-      return;
-    }
-  }
-  ldpp_dout(dpp, 20) << "MPSerializer lock renewal canceled" << dendl;
-}
-
-void MPRadosSerializer::start_renewal(ceph::timespan dur)
-{
-  auto lock = std::lock_guard{mutex};
-  renew_started = true;
-
-  // spawn a cancellable lock renewal coroutine that notifies a condition
-  // variable on completion
-  struct renewal_completion {
-    std::mutex& mutex;
-    ceph::async::async_cond<>& cond;
-    bool& done;
-
-    void operator()(std::exception_ptr) {
-      auto lock = std::unique_lock{mutex};
-      done = true;
-      cond.notify(lock);
-    }
-  };
-  auto completion = renewal_completion{mutex, cond, renew_canceled};
-
-  using namespace boost::asio;
-  spawn(ex,
-      [this, dur] (yield_context yield) {
-        renewal(this->dpp, *this, ioctx, oid, lock_state, timer, dur, yield);
-      }, bind_cancellation_slot(signal.slot(),
-                                bind_executor(ex, std::move(completion))));
-}
-
-void MPRadosSerializer::stop_renewal()
-{
-  auto lock = std::unique_lock{mutex};
-  if (!renew_started || // never started
-      renew_canceled) { // already done
-    return;
-  }
-
-  // signal cancellation
-  boost::asio::post(ex, [this] {
-      signal.emit(boost::asio::cancellation_type::terminal); });
-
-  // wait for notification of completion
-  boost::system::error_code ec_ignored;
-  cond.async_wait(lock, rgw::maybe_yield(dpp, y, ec_ignored));
-}
-
-int MPRadosSerializer::try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y)
-{
-  librados::ObjectWriteOperation op;
-  op.assert_exists();
-  lock_state.set_duration(dur);
-  lock_state.set_may_renew(false);
-  lock_state.lock_exclusive(&op);
-  int ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
-  if (! ret) {
-    locked = true;
-
-    start_renewal(dur);
-
-    // for renewal testing, inject a delay after lock acquisition
-    ceph_assert(dpp->get_cct());
-    const auto inject_delay = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_delay");
-    if (inject_delay) {
-      ldpp_dout(dpp, 10) << "MPSerializer injecting delay after lock..." << dendl;
-      auto timer = Timer{ex, std::chrono::seconds(inject_delay)};
-      if (y) {
-        timer.async_wait(y.get_yield_context());
-      } else {
-        timer.wait();
-      }
-      ldpp_dout(dpp, 10) << "MPSerializer waking up after injected delay" << dendl;
-    }
-  }
-  return ret;
-}
-
-int MPRadosSerializer::unlock(const DoutPrefixProvider *dpp, optional_yield y)
-{
-  // wait for the renewal coroutine to finish so it doesn't race with unlock
-  stop_renewal();
-
-  librados::ObjectWriteOperation op;
-  op.assert_exists();
-  lock_state.unlock(&op);
-  return rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
 }
 
 LCRadosSerializer::LCRadosSerializer(RadosStore* store, const std::string& _oid, const std::string& lock_name, const std::string& cookie) :

@@ -1079,9 +1079,11 @@ extent_len_t get_leaf_size(omap_type_t type) {
   if (type == omap_type_t::LOG) {
     return LOG_LEAF_BLOCK_SIZE;
   }
+  if (type == omap_type_t::EPHEMERAL) {
+    return EPHEMERAL_LEAF_BLOCK_SIZE;
+  }
   ceph_assert(type == omap_type_t::OMAP ||
-	      type == omap_type_t::XATTR ||
-	      type == omap_type_t::EPHEMERAL);
+	      type == omap_type_t::XATTR);
   return OMAP_LEAF_BLOCK_SIZE;
 }
 

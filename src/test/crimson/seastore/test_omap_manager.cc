@@ -922,6 +922,89 @@ TEST_P(omap_manager_test_t, replay)
   });
 }
 
+// Verify omap_type_t::EPHEMERAL uses 8 KiB leaves (EPHEMERAL_LEAF_BLOCK_SIZE),
+// enforces the matching single-KV leaf limit, splits to depth 2, survives
+// replay with laddr_index populated, contracts back to depth 1, and clears
+// without leaking extents.
+TEST_P(omap_manager_test_t, ephemeral_leaf_size_split_merge_and_replay)
+{
+  run_async([this] {
+    omap_root_t ep_root;
+    {
+      auto t = create_mutate_transaction();
+      ep_root = with_trans_intr(*t, [this](auto &t) {
+        return omap_manager->initialize_omap(
+          t, laddr_hint_t::create_global_md_hint(), omap_type_t::EPHEMERAL);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+
+    auto verify_ephemeral_leaf_sizes = [this] {
+      auto t = create_read_transaction();
+      unsigned leaf_count = 0;
+      with_trans_intr(*t, [this, &leaf_count](auto &t) {
+        return tm->get_lba_manager()->scan_mapped_space(
+          t,
+          [&leaf_count](paddr_t, extent_len_t len, extent_types_t type, laddr_t) {
+            if (type == extent_types_t::OMAP_LEAF) {
+              EXPECT_EQ(len, static_cast<extent_len_t>(EPHEMERAL_LEAF_BLOCK_SIZE));
+              ++leaf_count;
+            }
+          });
+      }).unsafe_get();
+      return leaf_count;
+    };
+
+    EXPECT_EQ(verify_ephemeral_leaf_sizes(), 1U);
+
+    // Entries below the 8 KiB leaf KV cap (2,046 B) succeed; entries above it
+    // return value_too_large.
+    {
+      auto t = create_mutate_transaction();
+      set_key(ep_root, *t, "L:00000001:k", rand_buffer(1750));
+      EXPECT_TRUE(set_key_too_large(ep_root, *t, "L:00000001:big", rand_buffer(2200)));
+      submit_transaction(std::move(t));
+      check_mappings(ep_root);
+    }
+
+    // Grow ephemeral tree to depth 2 (requires far fewer keys on 8 KiB leaves).
+    while (ep_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 16; ++i) {
+        set_key(ep_root, *t, rand_name(32), rand_buffer(256));
+      }
+      submit_transaction(std::move(t));
+    }
+    EXPECT_GE(verify_ephemeral_leaf_sizes(), 2U);
+    check_mappings(ep_root);
+
+    // Replay and verify laddr_index-backed reads and subsequent mutations.
+    replay();
+    check_mappings(ep_root);
+    EXPECT_GE(verify_ephemeral_leaf_sizes(), 2U);
+
+    // Contract back to depth 1 and verify leaf size + clean clear.
+    while (ep_root.get_depth() > 1 && test_omap_mappings.size() > 8) {
+      auto first = test_omap_mappings.begin()->first;
+      auto last = std::next(test_omap_mappings.begin(), 8)->first;
+      auto t = create_mutate_transaction();
+      rm_key_range(ep_root, *t, first, last);
+      submit_transaction(std::move(t));
+    }
+    EXPECT_EQ(ep_root.get_depth(), 1U);
+    EXPECT_EQ(verify_ephemeral_leaf_sizes(), 1U);
+    replay();
+    check_mappings(ep_root);
+
+    {
+      auto t_clear = create_mutate_transaction();
+      clear(ep_root, *t_clear);
+      submit_transaction(std::move(t_clear));
+    }
+    EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
 TEST_P(omap_manager_test_t, variable_key_value_sizes)
 {
   run_async([this] {

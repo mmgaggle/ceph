@@ -795,6 +795,8 @@ public:
     case extent_types_t::COLL_BLOCK:
     case extent_types_t::ONODE_BLOCK_STAGED:
     case extent_types_t::LOG_NODE:
+    case extent_types_t::OMAP_INNER:
+    case extent_types_t::OMAP_LEAF:
       return true;
     default:
       return false;
@@ -819,12 +821,15 @@ public:
     // retired (laddr_index_erase), both of which run before the extent is
     // invalidated. So a linked extent is always valid.
     assert(extent.is_valid());
-    assert(extent.get_type() == type);
     // Pending extents are transaction-local and must never be in the shared
     // index; insert/replace only link stable (CLEAN/DIRTY) extents.
     assert(extent.is_stable());
-    if (!extent.maybe_get_transactional_view(t)) {
-      // t retired it
+    if (extent.get_type() != type ||
+        !extent.maybe_get_transactional_view(t)) {
+      // Either t retired this extent (and may have reallocated laddr with
+      // another type, e.g. OMAP_LEAF <-> OMAP_INNER during split/merge), or a
+      // concurrent commit replaced laddr with a different type; fall back to
+      // the LBA walk so t sees its pending extent or detects the conflict.
       return get_extent_iertr::make_ready_future<CachedExtentRef>();
     }
     ++get_by_ext(get_by_src(stats.laddr_index_hits_by_src_ext, t.get_src()), type);
@@ -860,37 +865,42 @@ public:
   }
 
   // On mutation commit: point the index entry from prev to next.
-  // An is_laddr_indexed extent only reaches commit_replace_extent after being
-  // read via read_extent, which links the stable extent into the index on an
-  // LBA-walk miss. So prev is always linked here.
+  // Extents loaded via paddr-only paths (e.g., cleaner/rewrite or direct
+  // read_pin) may not be linked yet; verify no other extent occupies prev's
+  // laddr before linking next.
   void laddr_index_replace(CachedExtentRef next, CachedExtentRef prev) {
     // Shadow copies are never indexed (see laddr_index_insert).
     if (!is_laddr_indexed(prev->get_type()) || prev->is_shadow_extent()) {
       return;
     }
     auto &lprev = static_cast<LogicalCachedExtent&>(*prev);
-    assert(lprev.laddr_index_hook.is_linked());
     auto &lnext = static_cast<LogicalCachedExtent&>(*next);
     assert(!lnext.laddr_index_hook.is_linked());
     assert(lnext.get_laddr() == lprev.get_laddr());
-    lprev.laddr_index_hook.unlink();
+    if (lprev.laddr_index_hook.is_linked()) {
+      lprev.laddr_index_hook.unlink();
+    } else {
+      assert(laddr_index.find(lprev.get_laddr()) == laddr_index.end());
+    }
     [[maybe_unused]] auto [it, ok] = laddr_index.insert(lnext);
     assert(ok);
   }
 
   // On retire commit: the extent is no longer reachable by laddr.
-  // Shadow copies are never indexed (see laddr_index_insert). Anything
-  // reachable by laddr is linked (read, fresh commit, or absent placeholder),
-  // so a retired indexed extent should be linked; assert it, but guard the
-  // unlink so release builds stay safe.
+  // Shadow copies are never indexed (see laddr_index_insert). Extents loaded
+  // via paddr-only paths (e.g., cleaner or direct read_pin) may not be linked;
+  // assert no stale occupant remains at this laddr either way.
   void laddr_index_erase(CachedExtentRef ref) {
     if (!is_laddr_indexed(ref->get_type()) || ref->is_shadow_extent()) {
       return;
     }
     auto &lref = static_cast<LogicalCachedExtent&>(*ref);
-    assert(lref.laddr_index_hook.is_linked());
-    // O(1), no laddr re-hash
-    lref.laddr_index_hook.unlink();
+    if (lref.laddr_index_hook.is_linked()) {
+      // O(1), no laddr re-hash
+      lref.laddr_index_hook.unlink();
+    } else {
+      assert(laddr_index.find(lref.get_laddr()) == laddr_index.end());
+    }
   }
 
   void laddr_index_clear() {
@@ -1662,6 +1672,10 @@ public:
 	    e->set_invalid(t);
           } else {
             SUBDEBUGT(seastore_cache, "extent is alive -- {}", t, *e);
+            if (e->is_logical()) {
+              laddr_index_insert(
+                static_cast<LogicalCachedExtent&>(*e).get_laddr(), e);
+            }
           }
         });
       });
@@ -1942,7 +1956,7 @@ private:
   // Fixed bucket array backing laddr_index. The intrusive set never rehashes,
   // so this is sized generously; if the index outgrows it, lookups just get
   // slower (longer chains), never incorrect. Each bucket is one pointer.
-  static constexpr std::size_t LADDR_INDEX_BUCKETS = 8192; // power of 2
+  static constexpr std::size_t LADDR_INDEX_BUCKETS = 32768; // power of 2
   laddr_extent_index_t::bucket_type laddr_index_buckets[LADDR_INDEX_BUCKETS];
 
   // doesn't hold refs, so it never keeps an evicted extent alive; evicted

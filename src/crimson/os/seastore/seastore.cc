@@ -1975,19 +1975,21 @@ SeaStore::Shard::omap_get_values(
         t, std::move(root), keys);
     }
     auto root = select_log_omap_root(onode);
+    // Probe the smaller ephemeral tree first; only fall through to the primary
+    // OMAP tree for keys not already found in ephemeral_omap_root.
     return omaptree_get_values(
-      t, std::move(root), keys
-    ).si_then([this, &t, keys, ep_root=std::move(ep_root)](omap_values_t normal_vals) mutable {
-      if (normal_vals.size() == keys.size()) {
-        return base_iertr::make_ready_future<omap_values_t>(std::move(normal_vals));
+      t, std::move(ep_root), keys
+    ).si_then([this, &t, keys, root=std::move(root)](omap_values_t ep_vals) mutable {
+      if (ep_vals.size() == keys.size()) {
+        return base_iertr::make_ready_future<omap_values_t>(std::move(ep_vals));
       }
       return omaptree_get_values(
-        t, std::move(ep_root), keys
-      ).si_then([normal_vals=std::move(normal_vals)](omap_values_t ep_vals) mutable {
-        for (auto& [k, v] : ep_vals) {
-          normal_vals.try_emplace(k, std::move(v));
+        t, std::move(root), keys
+      ).si_then([ep_vals=std::move(ep_vals)](omap_values_t normal_vals) mutable {
+        for (auto& [k, v] : normal_vals) {
+          ep_vals.try_emplace(k, std::move(v));
         }
-        return base_iertr::make_ready_future<omap_values_t>(std::move(normal_vals));
+        return base_iertr::make_ready_future<omap_values_t>(std::move(ep_vals));
       });
     });
   }).finally([this] {

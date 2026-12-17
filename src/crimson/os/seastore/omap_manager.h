@@ -22,6 +22,7 @@
 #define OMAP_INNER_BLOCK_SIZE 8192
 #define OMAP_LEAF_BLOCK_SIZE 65536
 #define LOG_LEAF_BLOCK_SIZE 16384
+#define EPHEMERAL_LEAF_BLOCK_SIZE 8192
 
 template <>
 struct fmt::formatter<ObjectStore::omap_iter_seek_t> {

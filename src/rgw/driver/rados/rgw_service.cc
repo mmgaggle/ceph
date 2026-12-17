@@ -116,7 +116,7 @@ int RGWServices_Def::init(CephContext *cct,
   } else {
     sysobj->init(driver->getRados()->get_rados_handle(), sysobj_core.get());
   }
-  user_rados->init(driver->getRados()->get_rados_handle(), zone.get(),
+  user_rados->init(driver->getRados(), zone.get(),
                    mdlog.get(), sysobj.get(), sysobj_cache.get());
 
   can_shutdown = true;
@@ -379,8 +379,9 @@ int RGWCtlDef::init(RGWServices& svc, rgw::sal::Driver* driver,
       rados, *svc.sysobj, *svc.mdlog, svc.zone->get_zone_params());
   meta.account = rgwrados::account::create_metadata_handler(
       *svc.sysobj, svc.zone->get_zone_params());
+  auto* rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
   meta.group = rgwrados::group::create_metadata_handler(
-      *svc.sysobj, rados, svc.zone->get_zone_params());
+      rados_store ? rados_store->getRados() : nullptr);
 
   user = std::make_unique<RGWUserCtl>(svc.zone, svc.user);
 

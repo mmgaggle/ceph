@@ -25,6 +25,9 @@
 #include "rgw_process_env.h"
 #include "rgw_rest.h"
 #include "rgw_rest_iam.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "driver/rados/rgw_percolator_iam_groups.h"
+#endif
 
 
 static std::string make_resource_name(const RGWGroupInfo& info)
@@ -160,6 +163,7 @@ int RGWCreateGroup_IAM::forward_to_master(optional_yield y,
 
 void RGWCreateGroup_IAM::execute(optional_yield y)
 {
+  int32_t max_groups = -1;
   {
     // check the current group count against account limit
     RGWAccountInfo account;
@@ -171,7 +175,14 @@ void RGWCreateGroup_IAM::execute(optional_yield y)
       ldpp_dout(this, 4) << "failed to load iam account "
           << info.account_id << ": " << cpp_strerror(op_ret) << dendl;
     }
+    max_groups = account.max_groups;
 
+#ifdef WITH_RADOSGW_RADOS
+    if (driver->get_name().find("rados") != std::string::npos) {
+      // Enforced atomically inside rgwrados::group::write Percolator Txn
+      rgw::percolator::iam_groups::set_acct_max_groups(info.account_id, max_groups);
+    } else
+#endif
     if (account.max_groups >= 0) { // max_groups < 0 means unlimited
       uint32_t count = 0;
       op_ret = driver->count_account_groups(this, y, info.account_id, count);
@@ -208,6 +219,9 @@ void RGWCreateGroup_IAM::execute(optional_yield y)
   objv.generate_new_write_ver(get_cct());
   constexpr bool exclusive = true;
   op_ret = driver->store_group(this, y, info, attrs, objv, exclusive, nullptr);
+  if (op_ret == -ERR_LIMIT_EXCEEDED && s->err.message.empty() && max_groups >= 0) {
+    s->err.message = fmt::format("Group limit {} exceeded", max_groups);
+  }
 }
 
 void RGWCreateGroup_IAM::send_response()
@@ -635,6 +649,12 @@ void RGWDeleteGroup_IAM::execute(optional_yield y)
         }
         return driver->remove_group(this, y, info, objv);
       });
+  if (op_ret == -ENOTEMPTY) {
+    op_ret = -ERR_DELETE_CONFLICT;
+  }
+  if (op_ret == -ERR_DELETE_CONFLICT && s->err.message.empty()) {
+    s->err.message = "The group cannot be deleted until all users are removed";
+  }
 
   if (op_ret == -ENOENT) {
     if (!site.is_meta_master()) {
@@ -915,6 +935,9 @@ void RGWAddUserToGroup_IAM::execute(optional_yield y)
         constexpr bool exclusive = false;
         return user->store_user(this, y, exclusive, &old_info);
       });
+  if (op_ret == -ENOENT && s->err.message.empty()) {
+    s->err.message = "No such GroupName or UserName in the account";
+  }
 }
 
 void RGWAddUserToGroup_IAM::send_response()
@@ -1054,6 +1077,9 @@ void RGWRemoveUserFromGroup_IAM::execute(optional_yield y)
         constexpr bool exclusive = false;
         return user->store_user(this, y, exclusive, &old_info);
       });
+  if (op_ret == -ENOENT && s->err.message.empty()) {
+    s->err.message = "No such GroupName or UserName in the account";
+  }
 }
 
 void RGWRemoveUserFromGroup_IAM::send_response()

@@ -17,46 +17,14 @@
 
 #include <list>
 #include <string>
-#include "include/rados/librados_fwd.hpp"
 #include "include/encoding.h"
-#include "rgw_sal_fwd.h"
 
 namespace ceph { class Formatter; }
-class DoutPrefixProvider;
-class optional_yield;
-struct rgw_raw_obj;
-struct RGWGroupInfo;
-
 
 namespace rgwrados::groups {
 
-/// Add the given group to the list.
-int add(const DoutPrefixProvider* dpp,
-        optional_yield y,
-        librados::Rados& rados,
-        const rgw_raw_obj& obj,
-        const RGWGroupInfo& info,
-        bool exclusive, uint32_t limit);
-
-/// Remove the given group from the list.
-int remove(const DoutPrefixProvider* dpp,
-           optional_yield y,
-           librados::Rados& rados,
-           const rgw_raw_obj& obj,
-           std::string_view name);
-
-/// Return a paginated listing of group ids.
-int list(const DoutPrefixProvider* dpp,
-         optional_yield y,
-         librados::Rados& rados,
-         const rgw_raw_obj& obj,
-         std::string_view marker,
-         std::string_view path_prefix,
-         uint32_t max_items,
-         std::vector<std::string>& ids,
-         std::string& next_marker);
-
-// group-specific metadata for cls_user_account_resource
+// Historical cls_user_account_resource metadata kept for ceph-dencoder corpus
+// compatibility; live account-group indexing is handled by Percolator.
 struct resource_metadata {
   std::string group_id;
 

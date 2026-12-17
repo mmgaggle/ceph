@@ -27,6 +27,7 @@ class RGWSI_Zone;
 class RGWSI_SysObj;
 class RGWSI_SysObj_Cache;
 class RGWSI_SyncModules;
+class RGWRados;
 
 struct rgw_cache_entry_info;
 
@@ -71,6 +72,7 @@ class RGWSI_User_RADOS : public RGWSI_User
 
   int do_start(optional_yield, const DoutPrefixProvider *dpp) override;
 public:
+  RGWRados* store{nullptr};
   librados::Rados* rados{nullptr};
 
   struct Svc {
@@ -84,7 +86,7 @@ public:
   RGWSI_User_RADOS(CephContext *cct);
   ~RGWSI_User_RADOS();
 
-  void init(librados::Rados* rados_,
+  void init(RGWRados* store_,
             RGWSI_Zone *_zone_svc,
             RGWSI_MDLog *mdlog_svc,
             RGWSI_SysObj *_sysobj_svc,

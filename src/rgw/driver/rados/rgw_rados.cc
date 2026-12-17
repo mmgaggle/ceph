@@ -3686,6 +3686,9 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   tracepoint(rgw_rados, operate_enter, req_id.c_str());
   r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y, 0, &trace, &epoch);
   tracepoint(rgw_rados, operate_exit, req_id.c_str());
+  if (r == 0 || (r != -ECANCELED && r != -EEXIST && r != -ENOENT)) {
+    meta.head_written_or_ambiguous = true;
+  }
   if (r < 0) { /* we can expect to get -ECANCELED if object was replaced under,
                 or -ENOENT if was removed, or -EEXIST if it did not exist
                 before and now it does */
@@ -3832,6 +3835,7 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
                                         jspan_context& trace, bool log_op)
 {
   RGWBucketInfo& bucket_info = target->get_bucket_info();
+  meta.head_written_or_ambiguous = false;
 
   RGWRados::Bucket bop(target->get_store(), bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());

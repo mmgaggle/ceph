@@ -929,6 +929,9 @@ public:
                                      std::list<rgw_obj_index_key>& remove_objs,
                                      prefix_map_t& processed_prefixes) override;
   virtual int get_info(const DoutPrefixProvider *dpp, optional_yield y, rgw_placement_rule** rule, rgw::sal::Attrs* attrs = nullptr) override;
+  virtual int check_completion_status(const DoutPrefixProvider* dpp,
+                                      optional_yield y,
+                                      CompletionStatus& out_status) override;
   virtual std::unique_ptr<Writer> get_writer(const DoutPrefixProvider *dpp,
 			  optional_yield y,
 			  rgw::sal::Object* obj,
@@ -937,38 +940,36 @@ public:
 			  uint64_t part_num,
 			  const std::string& part_num_str) override;
 protected:
-  int cleanup_part_history(const DoutPrefixProvider* dpp,
-                           optional_yield y,
-                           RadosMultipartPart* part,
-                           std::list<rgw_obj_index_key>& remove_objs,
-                           boost::container::flat_set<std::string>& processed_prefixes);
+  void collect_part_history(
+      const DoutPrefixProvider* dpp,
+      uint32_t part_num,
+      const RGWObjManifest& part_manifest,
+      const std::set<std::string>& past_prefixes,
+      std::list<rgw_obj_index_key>& remove_objs,
+      cls_rgw_obj_chain& chain,
+      boost::container::flat_set<std::string>& seen_prefixes,
+      std::vector<std::pair<uint32_t, std::string>>* out_collected = nullptr);
+  int gc_or_delete_chain(const DoutPrefixProvider* dpp,
+                         optional_yield y,
+                         cls_rgw_obj_chain& chain);
 };
 
-class MPRadosSerializer : public StoreMPSerializer {
-  const DoutPrefixProvider* dpp;
-  optional_yield y; // context of request coroutine/thread
-  librados::IoCtx ioctx;
-  ::rados::cls::lock::Lock lock_state;
-
-  // lock renewal state
-  boost::asio::any_io_executor ex; // strand executor for renewal
-  using Timer = boost::asio::basic_waitable_timer<ceph::coarse_mono_clock>;
-  Timer timer;
-  boost::asio::cancellation_signal signal;
-  std::mutex mutex;
-  ceph::async::async_cond<> cond;
-  bool renew_started = false;
-  bool renew_canceled = false;
-  void start_renewal(ceph::timespan dur);
-  void stop_renewal();
-
+// No-op MPSerializer: RADOS multipart upload serialization is handled
+// unconditionally by the Percolator MPU state machine (rgw_percolator_mpu.h),
+// retiring legacy cls_lock + async renewal coroutines.
+class NoopMPSerializer : public StoreMPSerializer {
 public:
-  MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
-                    RadosStore* store, RadosObject* obj, const std::string& lock_name);
-  ~MPRadosSerializer() override;
+  NoopMPSerializer() = default;
+  ~NoopMPSerializer() override = default;
 
-  virtual int try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y) override;
-  virtual int unlock(const DoutPrefixProvider* dpp, optional_yield y) override;
+  int try_lock(const DoutPrefixProvider*, ceph::timespan, optional_yield) override {
+    locked = true;
+    return 0;
+  }
+  int unlock(const DoutPrefixProvider*, optional_yield) override {
+    clear_locked();
+    return 0;
+  }
 };
 
 class LCRadosSerializer : public StoreLCSerializer {

@@ -1615,6 +1615,33 @@ public:
   /** Get placement and/or attribute info for this upload */
   virtual int get_info(const DoutPrefixProvider *dpp, optional_yield y, rgw_placement_rule** rule, rgw::sal::Attrs* attrs = nullptr) = 0;
 
+  /** Durable multipart upload state (e.g. Percolator MPU state machine). */
+  struct CompletionStatus {
+    enum class State : uint8_t {
+      Unknown = 0, // no durable guard active (non-RADOS drivers)
+      Open = 1,
+      Completing = 2,
+      Completed = 3,
+      Aborted = 4,
+      NotFound = 5,
+    };
+    State state = State::Unknown;
+    std::string etag;
+    std::string version_id;
+    uint64_t size = 0;
+    std::optional<rgw::cksum::Cksum> cksum;
+  };
+
+  /** Query durable upload state without mutating state.
+   *  Returns 0 with State::Unknown when no durable guard is active, or
+   *  negative errno on guard/backend error (callers should fail closed). */
+  virtual int check_completion_status(const DoutPrefixProvider*,
+                                      optional_yield,
+                                      CompletionStatus& out_status) {
+    out_status = {};
+    return 0;
+  }
+
   /** Get a Writer to write to a part of this upload */
   virtual std::unique_ptr<Writer> get_writer(const DoutPrefixProvider *dpp,
 			  optional_yield y,

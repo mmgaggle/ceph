@@ -992,6 +992,45 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
       auto mpu = target->get_multipart_upload(key.name);
       auto sal_obj = target->get_object(key);
 
+      {
+        rgw::sal::MultipartUpload::CompletionStatus mp_status;
+        ret = mpu->check_completion_status(this, y, mp_status);
+        if (ret < 0) {
+          ldpp_dout(this, 0) << "ERROR: check_completion_status failed for LC multipart "
+                             << obj.key << " ret=" << ret << dendl;
+          return ret;
+        }
+        using State = rgw::sal::MultipartUpload::CompletionStatus::State;
+        if (mp_status.state == State::Completing) {
+          ldpp_dout(this, 5) << "Durable completion guard deferred LC abort for COMPLETING "
+                             << "multipart upload " << obj.key << dendl;
+          return -EBUSY;
+        }
+        if (mp_status.state == State::Aborted || mp_status.state == State::NotFound) {
+          ldpp_dout(this, 5) << "Durable completion guard skipped LC abort for terminal/missing "
+                             << "multipart upload " << obj.key << dendl;
+          return -ERR_NO_SUCH_UPLOAD;
+        }
+        if (mp_status.state == State::Completed) {
+          // Upload already durably completed. Remove ONLY the stale .meta
+          // object without ever GCing any parts.
+          auto meta_obj = mpu->get_meta_obj();
+          meta_obj->set_in_extra_data(true);
+          meta_obj->set_hash_source(mpu->get_key());
+          int dret = meta_obj->delete_object(
+              this, y, rgw::sal::FLAG_PREVENT_VERSIONING, nullptr, nullptr);
+          if (dret == 0 || dret == -ENOENT) {
+            ldpp_dout(this, 5) << "Durable completion guard removed stale .meta for COMPLETED "
+                               << "multipart upload " << obj.key << " (parts untouched)" << dendl;
+          } else {
+            ldpp_dout(this, 5) << "Durable completion guard failed to remove stale .meta for "
+                               << "COMPLETED multipart upload " << obj.key << " ret=" << dret
+                               << dendl;
+          }
+          return -ERR_NO_SUCH_UPLOAD;
+        }
+      }
+
       string etag;
       ret = sal_obj->load_obj_state(this, y, true);
       if (ret < 0) {
@@ -1003,21 +1042,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
       }
       auto size = sal_obj->get_size();
 
-      // take the completion's lock, as AbortMultipartUpload does. a
-      // completion that holds it may have written a head over these parts
-      auto meta_obj = mpu->get_meta_obj();
-      meta_obj->set_in_extra_data(true);
-      const ceph::timespan dur = std::chrono::seconds(
-        cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time"));
-      auto serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
-      ret = serializer->try_lock(this, dur, y);
-      if (ret < 0) {
-        ldpp_dout(this, 5) << "not aborting multipart upload " << obj.key
-            << " now, its lock is held or gone, ret=" << ret << dendl;
-        return ret;
-      }
       ret = mpu->abort(this, cct, y);
-      serializer->unlock(this, y);
       if (ret == 0) {
         const auto event_type = rgw::notify::ObjectExpirationAbortMPU;
         send_notification(this, y, driver, sal_obj.get(), target, etag, size,

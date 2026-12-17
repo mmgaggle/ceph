@@ -7852,6 +7852,36 @@ try_sum_part_cksums(const DoutPrefixProvider *dpp,
   return op_ret;
 } /* try_sum_part_chksums */
 
+static std::string calc_multipart_etag(const RGWMultiCompleteUpload* parts)
+{
+  if (!parts || parts->parts.empty()) {
+    return {};
+  }
+  MD5 hash;
+  // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
+  hash.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
+  for (const auto& [index, part] : parts->parts) {
+    (void)index;
+    std::string partetag = rgw_string_unquote(part);
+    if (partetag.size() != CEPH_CRYPTO_MD5_DIGESTSIZE * 2) {
+      return {};
+    }
+    char petag[CEPH_CRYPTO_MD5_DIGESTSIZE];
+    if (hex_to_buf(partetag.c_str(), petag, CEPH_CRYPTO_MD5_DIGESTSIZE) !=
+        CEPH_CRYPTO_MD5_DIGESTSIZE) {
+      return {};
+    }
+    hash.Update(reinterpret_cast<const unsigned char*>(petag), sizeof(petag));
+  }
+  unsigned char final_etag[CEPH_CRYPTO_MD5_DIGESTSIZE];
+  std::string final_etag_str;
+  final_etag_str.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2 + 16);
+  hash.Final(final_etag);
+  buf_to_hex(final_etag, std::back_inserter(final_etag_str));
+  fmt::format_to(std::back_inserter(final_etag_str), "-{}", parts->parts.size());
+  return final_etag_str;
+}
+
 void RGWCompleteMultipart::execute(optional_yield y)
 {
   RGWMultiCompleteUpload* parts;
@@ -7902,6 +7932,55 @@ void RGWCompleteMultipart::execute(optional_yield y)
 
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
 
+  auto apply_durable_status = [&](const rgw::sal::MultipartUpload::CompletionStatus& st) -> bool {
+    using State = rgw::sal::MultipartUpload::CompletionStatus::State;
+    if (st.state == State::Aborted || st.state == State::NotFound) {
+      s->err.message = "The specified multipart upload does not exist.";
+      op_ret = -ERR_NO_SUCH_UPLOAD;
+      return true;
+    }
+    if (st.state == State::Completed) {
+      if (!st.etag.empty() && st.etag == calc_multipart_etag(parts)) {
+        ldpp_dout(this, 4) << "NOTICE: Multipart upload " << upload_id
+                           << " already durably COMPLETED (idempotent retry), etag="
+                           << st.etag << dendl;
+        etag = st.etag;
+        s->obj_size = st.size;
+        if (!st.version_id.empty()) {
+          version_id = st.version_id;
+          s->object->set_instance(st.version_id);
+        }
+        if (st.cksum) {
+          cksum = st.cksum;
+          armored_cksum = cksum->to_armor();
+          if (cksum->composite()) {
+            *armored_cksum += fmt::format("-{}", parts->parts.size());
+          }
+        }
+        op_ret = 0;
+        return true;
+      }
+      s->err.message = "The specified multipart upload does not exist.";
+      op_ret = -ERR_NO_SUCH_UPLOAD;
+      return true;
+    }
+    return false;
+  };
+
+  {
+    rgw::sal::MultipartUpload::CompletionStatus mp_status;
+    int sr = upload->check_completion_status(this, y, mp_status);
+    if (sr < 0) {
+      ldpp_dout(this, 0) << "ERROR: check_completion_status failed for "
+                         << upload_id << " ret=" << sr << dendl;
+      op_ret = sr;
+      return;
+    }
+    if (apply_durable_status(mp_status)) {
+      return;
+    }
+  }
+
   rgw_placement_rule* dest_placement;
   op_ret = upload->get_info(this, s->yield, &dest_placement);
 
@@ -7933,36 +8012,23 @@ void RGWCompleteMultipart::execute(optional_yield y)
   meta_obj->set_in_extra_data(true);
   meta_obj->set_hash_source(s->object->get_name());
 
-  /* take a cls lock on meta_obj to prevent racing completions (or retries)
-     from deleting the parts*/
-  int max_lock_secs_mp =
-    s->cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time");
-  const ceph::timespan dur = std::chrono::seconds(max_lock_secs_mp);
-
-  serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
-  op_ret = serializer->try_lock(this, dur, y);
+  op_ret = meta_obj->get_obj_attrs(s->yield, this);
   if (op_ret == -ENOENT) {
-    // CompleteMultipartUpload should be idempotent - return success if the
-    // upload already completed. but note that this check isn't reliable in
-    // cases where the upload completed successfully but was later overwritten
-    // or deleted
-    if (check_previously_completed(parts)) {
-      ldpp_dout(this, 4) << "NOTICE: This multipart completion is already completed" << dendl;
-      op_ret = 0;
+    rgw::sal::MultipartUpload::CompletionStatus mp_status;
+    int sr = upload->check_completion_status(this, y, mp_status);
+    if (sr < 0) {
+      ldpp_dout(this, 0) << "ERROR: check_completion_status failed after meta ENOENT for "
+                         << upload_id << " ret=" << sr << dendl;
+      op_ret = sr;
+      return;
+    }
+    if (apply_durable_status(mp_status)) {
       return;
     }
     s->err.message = "The specified multipart upload does not exist.";
     op_ret = -ERR_NO_SUCH_UPLOAD;
     return;
   }
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "failed to acquire lock" << dendl;
-    op_ret = -ERR_INTERNAL_ERROR;
-    s->err.message = "This multipart completion is already in progress";
-    return;
-  }
-
-  op_ret = meta_obj->get_obj_attrs(s->yield, this);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << meta_obj
 		     << " ret=" << op_ret << dendl;
@@ -8071,13 +8137,6 @@ void RGWCompleteMultipart::execute(optional_yield y)
     return;
   }
 
-  if (!serializer->is_locked()) {
-    // lock renewal failed, it's not safe to commit the head object
-    op_ret = -ERR_INTERNAL_ERROR;
-    s->err.message = "This multipart completion is already in progress";
-    return;
-  }
-
   op_ret =
     upload->complete(this, y, s->cct, parts->parts, remove_objs, accounted_size,
                      compressed, cs_info, ofs, s->req_id, s->owner, olh_epoch,
@@ -8086,6 +8145,10 @@ void RGWCompleteMultipart::execute(optional_yield y)
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: upload complete failed ret=" << op_ret << dendl;
     return;
+  }
+
+  if (s->bucket->versioning_enabled() && !s->object->get_instance().empty()) {
+    version_id = s->object->get_instance();
   }
 
   s->obj_size = ofs;
@@ -8102,10 +8165,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
     // when the bucket is, as that would add an unneeded delete marker
     int ret = meta_obj->delete_object(this, y, rgw::sal::FLAG_PREVENT_VERSIONING, &remove_objs, &objv_tracker);
     if (ret != -ECANCELED || i == MAX_DELETE_RETRIES - 1) {
-      if (ret >= 0) {
-        /* serializer's exclusive lock is released */
-        serializer->clear_locked();
-      } else {
+      if (ret < 0 && ret != -ENOENT) {
         ldpp_dout(this, 1) << "ERROR: failed to remove object " << meta_obj << ", ret: " << ret << dendl;
       }
       break;
@@ -8142,92 +8202,6 @@ void RGWCompleteMultipart::execute(optional_yield y)
   }
 } // RGWCompleteMultipart::execute
 
-bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUpload* parts)
-{
-  // re-calculate the etag from the parts and compare to the existing object
-  int ret = s->object->get_obj_attrs(s->yield, this);
-  if (ret < 0) {
-    ldpp_dout(this, 0) << __func__ << "() ERROR: get_obj_attrs() returned ret=" << ret << dendl;
-    return false;
-  }
-  rgw::sal::Attrs sattrs = s->object->get_attrs();
-  string oetag = sattrs[RGW_ATTR_ETAG].to_str();
-
-  MD5 hash;
-  // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
-  hash.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
-  for (const auto& [index, part] : parts->parts) {
-    std::string partetag = rgw_string_unquote(part);
-    char petag[CEPH_CRYPTO_MD5_DIGESTSIZE];
-    hex_to_buf(partetag.c_str(), petag, CEPH_CRYPTO_MD5_DIGESTSIZE);
-    hash.Update((const unsigned char *)petag, sizeof(petag));
-    ldpp_dout(this, 20)
-      << __func__ << "() re-calculating multipart etag: part: "
-      << index << ", etag: " << partetag << dendl;
-  }
-
-  unsigned char final_etag[CEPH_CRYPTO_MD5_DIGESTSIZE];
-  std::string final_etag_str;
-  final_etag_str.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2 + 16);
-  hash.Final(final_etag);
-  buf_to_hex(final_etag, std::back_inserter(final_etag_str));
-  fmt::format_to(std::back_inserter(final_etag_str), "-{}", parts->parts.size());
-
-  if (oetag.compare(final_etag_str) != 0) {
-    ldpp_dout(this, 1) << __func__ << "() NOTICE: etag mismatch: object etag:"
-                                  << oetag << ", re-calculated etag:" << final_etag_str << dendl;
-    return false;
-  }
-  ldpp_dout(this, 5) << __func__
-                     << "() object etag and re-calculated etag match, etag: "
-                     << oetag << dendl;
-  etag = oetag;
-
-  /* assign cksum and armored_cksum */
-  auto iter = sattrs.find(RGW_ATTR_CKSUM);
-  if (iter != sattrs.end()) {
-    auto bliter = iter->second.cbegin();
-    try {
-      rgw::cksum::Cksum tcksum;
-      tcksum.decode(bliter);
-      cksum = std::move(tcksum);
-
-      /* extract a multipart etag's part-count suffix, or "" if
-       * (impossibly) it's not present */
-      auto extract_part_count = [](std::string& etag) -> std::string {
-        std::string str{""};
-        auto pos = etag.find("-");
-        if (pos != std::string::npos) {
-          str = etag.substr(pos, etag.length()-pos);
-        }
-          return str;
-      };
-
-      armored_cksum = cksum->to_armor();
-      if (cksum->composite()) {
-        *armored_cksum += extract_part_count(etag);
-      }
-    } catch (buffer::error& err) {
-      ldpp_dout(this, 0) << "ERROR: could not decode stored cksum, caught buffer::error" << dendl;
-    }
-  }
-
-  return true;
-}
-
-void RGWCompleteMultipart::complete()
-{
-  /* release exclusive lock iff not already */
-  if (unlikely(serializer.get() && serializer->is_locked())) {
-    int r = serializer->unlock(this, s->yield);
-    if (r < 0) {
-      ldpp_dout(this, 0) << "WARNING: failed to unlock " << *serializer.get() << dendl;
-    }
-  }
-
-  send_response();
-}
-
 int RGWAbortMultipart::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
@@ -8252,37 +8226,50 @@ void RGWAbortMultipart::execute(optional_yield y)
   op_ret = -EINVAL;
   string upload_id;
   upload_id = s->info.args.get("uploadId");
-  std::unique_ptr<rgw::sal::Object> meta_obj;
   std::unique_ptr<rgw::sal::MultipartUpload> upload;
 
   if (upload_id.empty() || rgw::sal::Object::empty(s->object.get()))
     return;
 
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
-  meta_obj = upload->get_meta_obj();
-  meta_obj->set_in_extra_data(true);
-  meta_obj->get_obj_attrs(s->yield, this);
+
+  {
+    rgw::sal::MultipartUpload::CompletionStatus mp_status;
+    int sr = upload->check_completion_status(this, y, mp_status);
+    if (sr < 0) {
+      ldpp_dout(this, 0) << "ERROR: check_completion_status failed for abort "
+                         << upload_id << " ret=" << sr << dendl;
+      op_ret = sr;
+      return;
+    }
+    using State = rgw::sal::MultipartUpload::CompletionStatus::State;
+    if (mp_status.state == State::Completed ||
+        mp_status.state == State::Aborted ||
+        mp_status.state == State::NotFound) {
+      ldpp_dout(this, 5) << "Durable completion guard rejected AbortMultipartUpload for "
+                         << "terminal/missing upload " << upload_id << dendl;
+      op_ret = -ERR_NO_SUCH_UPLOAD;
+      return;
+    }
+    if (mp_status.state == State::Completing) {
+      ldpp_dout(this, 5) << "Durable completion guard rejected AbortMultipartUpload for "
+                         << "COMPLETING upload " << upload_id << dendl;
+      op_ret = -EBUSY;
+      return;
+    }
+  }
 
   jspan_context trace_ctx(false, false);
   if (tracing::rgw::tracer.is_enabled()) {
+    auto meta_obj = upload->get_meta_obj();
+    meta_obj->set_in_extra_data(true);
+    meta_obj->get_obj_attrs(s->yield, this);
     // read meta object attributes for trace info
     extract_span_context(meta_obj->get_attrs(), trace_ctx);
   }
   multipart_trace = tracing::rgw::tracer.add_span(name(), trace_ctx);
 
-  int max_lock_secs_mp =
-    s->cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time");
-  const ceph::timespan dur = std::chrono::seconds(max_lock_secs_mp);
-  auto serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
-  op_ret = serializer->try_lock(this, dur, y);
-  if (op_ret < 0) {
-    if (op_ret == -ENOENT) {
-      op_ret = -ERR_NO_SUCH_UPLOAD;
-    }
-    return;
-  }
   op_ret = upload->abort(this, s->cct, y);
-  serializer->unlock(this, y);
 }
 
 int RGWListMultipart::verify_permission(optional_yield y)
@@ -8309,6 +8296,24 @@ void RGWListMultipart::execute(optional_yield y)
     return;
 
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
+
+  {
+    rgw::sal::MultipartUpload::CompletionStatus mp_status;
+    int sr = upload->check_completion_status(this, y, mp_status);
+    if (sr < 0) {
+      ldpp_dout(this, 0) << "ERROR: check_completion_status failed for list_parts "
+                         << upload_id << " ret=" << sr << dendl;
+      op_ret = sr;
+      return;
+    }
+    using State = rgw::sal::MultipartUpload::CompletionStatus::State;
+    if (mp_status.state == State::Completed ||
+        mp_status.state == State::Aborted ||
+        mp_status.state == State::NotFound) {
+      op_ret = -ERR_NO_SUCH_UPLOAD;
+      return;
+    }
+  }
 
   rgw::sal::Attrs attrs;
   op_ret = upload->get_info(this, s->yield, &placement, &attrs);

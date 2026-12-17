@@ -690,6 +690,105 @@ options:
   default: 0
   services:
   - rgw
+- name: rgw_percolator_tso_domain
+  type: str
+  level: advanced
+  desc: TSOMonitor domain name used by RGW's embedded TSO and Percolator client
+  default: default
+  services:
+  - rgw
+- name: rgw_percolator_pool
+  type: str
+  level: advanced
+  desc: RADOS pool used for RGW Percolator coordination metadata (defaults to zone
+    control_pool when empty)
+  services:
+  - rgw
+- name: rgw_percolator_lock_ttl_ms
+  type: uint
+  level: advanced
+  desc: Lock TTL in milliseconds for RGW Percolator transactions
+  default: 3000
+  min: 100
+  max: 3600000
+  services:
+  - rgw
+- name: rgw_percolator_tso_failover_timeout_ms
+  type: uint
+  level: advanced
+  desc: Maximum wait in milliseconds for librados-tso leader discovery or failover
+  default: 30000
+  min: 1000
+  max: 300000
+  services:
+  - rgw
+- name: rgw_percolator_tso_transport
+  type: str
+  level: advanced
+  desc: Transport protocol used by RGW's librados-tso client (udp or tcp)
+  default: udp
+  enum_values:
+  - udp
+  - tcp
+  services:
+  - rgw
+- name: rgw_percolator_tso_embed
+  type: bool
+  level: advanced
+  desc: Embed a librados-tso Server inside radosgw so clusters require no separate
+    ceph-tso daemon (automatically disabled by default in radosgw-admin)
+  default: true
+  services:
+  - rgw
+- name: rgw_percolator_tso_bind_addr
+  type: str
+  level: advanced
+  desc: Bind address (host:port) for RGW's embedded TSO server (port 0 selects an
+    ephemeral port to avoid collisions across co-located gateways)
+  default: 0.0.0.0:0
+  services:
+  - rgw
+- name: rgw_percolator_tso_advertise_addr
+  type: str
+  level: advanced
+  desc: Advertised host:port for RGW's embedded TSO server (auto-resolved from
+    librados public address and bound port when empty)
+  services:
+  - rgw
+- name: rgw_percolator_tso_eligible
+  type: bool
+  level: advanced
+  desc: Whether this radosgw daemon's embedded TSO is eligible for leader election
+  default: true
+  services:
+  - rgw
+- name: rgw_percolator_tso_max_standbys
+  type: uint
+  level: advanced
+  desc: Maximum standby TSO members before additional radosgw daemons skip
+    starting redundant embedded TSO servers (0 disables cap)
+  default: 3
+  min: 0
+  max: 64
+  services:
+  - rgw
+- name: rgw_percolator_tso_udp_threads
+  type: uint
+  level: advanced
+  desc: Number of SO_REUSEPORT UDP reactor threads for RGW's embedded TSO server
+  default: 2
+  min: 1
+  max: 32
+  services:
+  - rgw
+- name: rgw_percolator_tso_admin_fallback
+  type: bool
+  level: advanced
+  desc: Allow radosgw-admin (when rgw_percolator_tso_embed is false) to start an
+    ephemeral local TSO server with graceful yield if no live TSO leader exists
+  default: true
+  services:
+  - rgw
 - name: rgw_script_uri
   type: str
   level: dev

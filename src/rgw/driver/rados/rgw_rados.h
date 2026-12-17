@@ -431,19 +431,6 @@ class RGWRados
   int get_system_obj_ref(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj, rgw_rados_ref *ref);
   uint64_t max_bucket_id{0};
 
-  int clear_olh(const DoutPrefixProvider *dpp,
-                RGWObjectCtx& obj_ctx,
-                const rgw_obj& obj,
-                RGWBucketInfo& bucket_info,
-                rgw_rados_ref& ref,
-                const std::string& tag,
-                const uint64_t ver,
-                optional_yield y);
-
-  int get_olh_target_state(const DoutPrefixProvider *dpp, RGWObjectCtx& rctx,
-			   RGWBucketInfo& bucket_info, const rgw_obj& obj,
-			   RGWObjState *olh_state, RGWObjStateManifest **psm,
-			   optional_yield y);
   int get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
                          RGWBucketInfo& bucket_info, const rgw_obj& obj,
                          RGWObjStateManifest** psm, bool follow_olh,
@@ -456,7 +443,6 @@ class RGWRados
   int update_placement_map();
 
   void remove_rgw_head_obj(librados::ObjectWriteOperation& op);
-  void cls_obj_check_prefix_exist(librados::ObjectOperation& op, const std::string& prefix, bool fail_if_exist);
   void cls_obj_check_mtime(librados::ObjectOperation& op, const real_time& mtime, bool high_precision_time, RGWCheckMTimeType type);
 protected:
   CephContext* cct{nullptr};
@@ -940,6 +926,7 @@ public:
 	bool abortmp;
 	uint64_t parts_accounted_size;
 	obj_version *check_objv;
+	bool update_quota_stats{true}; // false if the object was never counted
 
         DeleteParams() : versioning_status(0), null_verid(false), olh_epoch(0), bilog_flags(0), remove_objs(NULL), high_precision_time(false), zones_trace(nullptr), abortmp(false), parts_accounted_size(0), check_objv(nullptr) {}
       } params;
@@ -1478,12 +1465,8 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                              optional_yield y,
                              const DoutPrefixProvider *dpp);
 
-  void bucket_index_guard_olh_op(const DoutPrefixProvider *dpp, RGWObjState& olh_state, librados::ObjectOperation& op);
-  void olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, const std::string& op_tag, optional_yield y);
-  int olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y);
-  int olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y);
   int bucket_index_link_olh(const DoutPrefixProvider *dpp,
-                            RGWBucketInfo& bucket_info, RGWObjState& olh_state,
+                            RGWBucketInfo& bucket_info, const std::string& olh_tag,
                             const rgw_obj& obj_instance, bool delete_marker,
                             const std::string& op_tag, struct rgw_bucket_dir_entry_meta *meta,
                             uint64_t olh_epoch,
@@ -1507,15 +1490,8 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                                 RGWBucketInfo& bucket_info, RGWObjState& state,
                                 const rgw_obj& obj_instance, uint64_t ver_marker,
                                 std::map<uint64_t, std::vector<rgw_bucket_olh_log_entry> > *log, bool *is_truncated, optional_yield y);
-  int bucket_index_trim_olh_log(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, RGWObjState& obj_state, const rgw_obj& obj_instance, uint64_t ver, optional_yield y);
+  int bucket_index_trim_olh_log(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, const std::string& olh_tag, const rgw_obj& obj_instance, uint64_t ver, optional_yield y);
   int bucket_index_clear_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, const std::string& olh_tag, const rgw_obj& obj_instance, optional_yield y);
-  int apply_olh_log(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx, RGWObjState& obj_state,
-		    RGWBucketInfo& bucket_info, const rgw_obj& obj,
-                    bufferlist& obj_tag, std::map<uint64_t, std::vector<rgw_bucket_olh_log_entry> >& log,
-                    uint64_t *plast_ver, optional_yield y, bool null_verid,
-		    rgw_zone_set *zones_trace = nullptr,
-		    bool log_op = true,
-		    const bool force = false);
   int update_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx, RGWObjState *state,
 		 RGWBucketInfo& bucket_info, const rgw_obj& obj, optional_yield y,
 		 rgw_zone_set *zones_trace = nullptr, bool null_verid = false,
@@ -1539,19 +1515,19 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
               optional_yield y,
 	      rgw_zone_set *zones_trace = nullptr,
 	      bool log_data_change = false,
-	      bool skip_olh_obj_update = false); // can skip the OLH object update if, for example, repairing index
-  int repair_olh(const DoutPrefixProvider *dpp, RGWObjState* state, const RGWBucketInfo& bucket_info,
-                 const rgw_obj& obj, optional_yield y);
+	      bool skip_olh_obj_update = false,
+	      const std::string* precommitted_olh_tag = nullptr,
+	      const bufferlist* pre_null_idtag = nullptr);
   int unlink_obj_instance(const DoutPrefixProvider *dpp,
 			  RGWObjectCtx& obj_ctx, RGWBucketInfo& bucket_info,
 			  const rgw_obj& target_obj,
                           uint64_t olh_epoch, optional_yield y,
 			  uint16_t bilog_flags, bool null_verid,
 			  rgw_zone_set *zones_trace = nullptr,
-			  bool log_op = true, const bool force = false, const bool skip_olh_obj_update = false);
+			  bool log_op = true, const bool force = false,
+			  const bool skip_olh_obj_update = false,
+			  const bool is_delete_marker = false);
 
-  void check_pending_olh_entries(const DoutPrefixProvider *dpp, std::map<std::string, bufferlist>& pending_entries, std::map<std::string, bufferlist> *rm_pending_entries);
-  int remove_olh_pending_entries(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::map<std::string, bufferlist>& pending_attrs, optional_yield y);
   int follow_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, RGWObjectCtx& ctx, RGWObjState *state, const rgw_obj& olh_obj, rgw_obj *target, optional_yield y);
   int get_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, const rgw_obj& obj, RGWOLHInfo *olh, optional_yield y);
 

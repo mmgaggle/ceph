@@ -105,6 +105,12 @@ public:
     });
   }
 
+  void update_ephemeral_omap_root(Transaction &t, omap_root_t &eroot) final {
+    with_mutable_layout(t, [&eroot](onode_layout_t &mlayout) {
+      mlayout.ephemeral_omap_root.update(eroot);
+    });
+  }
+
   void update_object_data(Transaction &t, object_data_t &odata) final {
     with_mutable_layout(t, [&odata](onode_layout_t &mlayout) {
       mlayout.object_data.update(odata);
@@ -155,6 +161,8 @@ public:
       ret->update_omap_root(t, root);
       root = layout.xattr_root.get(LADDR_HINT_NULL);
       ret->update_xattr_root(t, root);
+      root = layout.ephemeral_omap_root.get(LADDR_HINT_NULL);
+      ret->update_ephemeral_omap_root(t, root);
     }
     {
       auto data = object_data_t{L_ADDR_NULL, 0};
@@ -164,6 +172,8 @@ public:
       update_omap_root(t, root);
       root.type = omap_type_t::XATTR;
       update_xattr_root(t, root);
+      root.type = omap_type_t::EPHEMERAL;
+      update_ephemeral_omap_root(t, root);
     }
     return ret;
   }

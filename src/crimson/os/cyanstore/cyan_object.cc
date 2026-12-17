@@ -95,17 +95,18 @@ int Object::truncate(uint64_t new_size)
 }
 
 void Object::encode(bufferlist& bl) const {
-  ENCODE_START(1, 1, bl);
+  ENCODE_START(2, 1, bl);
   bufferlist data = read(0, size);
   encode(data, bl);
   encode(xattr, bl);
   encode(omap_header, bl);
   encode(omap, bl);
+  encode(ephemeral_omap, bl);
   ENCODE_FINISH(bl);
 }
 
 void Object::decode(bufferlist::const_iterator& p) {
-  DECODE_START(1, p);
+  DECODE_START(2, p);
   bufferlist data;
   decode(data, p);
   pages.clear();
@@ -114,6 +115,11 @@ void Object::decode(bufferlist::const_iterator& p) {
   decode(xattr, p);
   decode(omap_header, p);
   decode(omap, p);
+  if (struct_v >= 2) {
+    decode(ephemeral_omap, p);
+  } else {
+    ephemeral_omap.clear();
+  }
   DECODE_FINISH(p);
 }
 

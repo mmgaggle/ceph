@@ -29,6 +29,7 @@ struct Object : public boost::intrusive_ref_counter<
   std::map<std::string,bufferlist,std::less<>> xattr;
   bufferlist omap_header;
   std::map<std::string,bufferlist> omap;
+  std::map<std::string,bufferlist> ephemeral_omap;
 
   typedef boost::intrusive_ptr<Object> Ref;
 

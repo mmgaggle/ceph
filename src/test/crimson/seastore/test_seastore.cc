@@ -1245,6 +1245,166 @@ TEST_P(seastore_test_t, omap_test_simple)
   });
 }
 
+TEST_P(seastore_test_t, omap_ephemeral_isolation_clone_rename_replay)
+{
+  run_async([this] {
+    auto oid = make_oid(0);
+    auto make_bl = [](std::string_view s) {
+      bufferlist bl;
+      bl.append(s);
+      return bl;
+    };
+    auto iterate_keys = [&](const ghobject_t &obj, uint32_t op_flags,
+                            ObjectStore::omap_iter_seek_t seek =
+                              ObjectStore::omap_iter_seek_t::min_lower_bound()) {
+      std::vector<std::pair<std::string, std::string>> out;
+      std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)> cb =
+        [&out](std::string_view k, std::string_view v) {
+          out.emplace_back(std::string(k), std::string(v));
+          return ObjectStore::omap_iter_ret_t::NEXT;
+        };
+      sharded_seastore->omap_iterate(coll, obj, seek, cb, op_flags).unsafe_get();
+      return out;
+    };
+
+    // 1. Write normal keys (K:a, W:a) and ephemeral keys (L:a, L:b, M:mid)
+    {
+      CTransaction t;
+      t.touch(coll_name, oid);
+      std::map<std::string, bufferlist> norm{
+        {"K:a", make_bl("ka")},
+        {"W:a", make_bl("wa")},
+      };
+      std::map<std::string, bufferlist> eph{
+        {"L:a", make_bl("la")},
+        {"L:b", make_bl("lb")},
+        {"M:mid", make_bl("mm")},
+      };
+      t.omap_setkeys(coll_name, oid, norm, CTransaction::OMAP_HINT_NONE);
+      t.omap_setkeys(coll_name, oid, eph, CTransaction::OMAP_HINT_EPHEMERAL);
+      do_transaction(std::move(t));
+    }
+
+    // 2. Verify point lookups with EPHEMERAL, NORMAL_ONLY, and ALL (0)
+    {
+      std::set<std::string> all_keys{"K:a", "L:a", "L:b", "M:mid", "W:a"};
+      auto res_eph = sharded_seastore->omap_get_values(
+        coll, oid, all_keys, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL).unsafe_get();
+      EXPECT_EQ(res_eph.size(), 3u);
+      EXPECT_EQ(res_eph.at("L:a").to_str(), "la");
+      EXPECT_EQ(res_eph.at("L:b").to_str(), "lb");
+      EXPECT_EQ(res_eph.at("M:mid").to_str(), "mm");
+
+      auto res_norm = sharded_seastore->omap_get_values(
+        coll, oid, all_keys, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY).unsafe_get();
+      EXPECT_EQ(res_norm.size(), 2u);
+      EXPECT_EQ(res_norm.at("K:a").to_str(), "ka");
+      EXPECT_EQ(res_norm.at("W:a").to_str(), "wa");
+
+      auto res_all = sharded_seastore->omap_get_values(
+        coll, oid, all_keys, 0).unsafe_get();
+      EXPECT_EQ(res_all.size(), 5u);
+    }
+
+    // 3. Verify iteration isolation and 2-way sorted merge (ALL) + seek
+    {
+      using vec_t = std::vector<std::pair<std::string, std::string>>;
+      EXPECT_EQ(iterate_keys(oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL),
+                (vec_t{{"L:a", "la"}, {"L:b", "lb"}, {"M:mid", "mm"}}));
+      EXPECT_EQ(iterate_keys(oid, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY),
+                (vec_t{{"K:a", "ka"}, {"W:a", "wa"}}));
+      EXPECT_EQ(iterate_keys(oid, 0),
+                (vec_t{{"K:a", "ka"}, {"L:a", "la"}, {"L:b", "lb"},
+                       {"M:mid", "mm"}, {"W:a", "wa"}}));
+      EXPECT_EQ(iterate_keys(oid, 0,
+                             ObjectStore::omap_iter_seek_t{"L:a", ObjectStore::omap_iter_seek_t::UPPER_BOUND}),
+                (vec_t{{"L:b", "lb"}, {"M:mid", "mm"}, {"W:a", "wa"}}));
+    }
+
+    // 4. Remove L:b from ephemeral tree only
+    {
+      CTransaction t;
+      t.omap_rmkeys(coll_name, oid, std::set<std::string>{"L:b"},
+                    CTransaction::OMAP_HINT_EPHEMERAL | CTransaction::OMAP_HINT_SINGLE_DELETE);
+      do_transaction(std::move(t));
+    }
+
+    // 5. Remount SeaStore to verify journal replay of UPDATE_EPHEMERAL_OMAP_ROOT
+    coll.reset();
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    {
+      using vec_t = std::vector<std::pair<std::string, std::string>>;
+      EXPECT_EQ(iterate_keys(oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL),
+                (vec_t{{"L:a", "la"}, {"M:mid", "mm"}}));
+      EXPECT_EQ(iterate_keys(oid, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY),
+                (vec_t{{"K:a", "ka"}, {"W:a", "wa"}}));
+    }
+
+    // 6. Clone preserves ephemeral_omap_root independently of subsequent head mutations
+    auto clone_oid = oid;
+    clone_oid.hobj.snap = 10;
+    {
+      CTransaction t;
+      t.clone(coll_name, oid, clone_oid);
+      do_transaction(std::move(t));
+    }
+    {
+      CTransaction t;
+      t.omap_rmkeys(coll_name, oid, std::set<std::string>{"L:a"},
+                    CTransaction::OMAP_HINT_EPHEMERAL);
+      std::map<std::string, bufferlist> eph_new{{"L:head", make_bl("lh")}};
+      t.omap_setkeys(coll_name, oid, eph_new, CTransaction::OMAP_HINT_EPHEMERAL);
+      do_transaction(std::move(t));
+    }
+    {
+      using vec_t = std::vector<std::pair<std::string, std::string>>;
+      EXPECT_EQ(iterate_keys(clone_oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL),
+                (vec_t{{"L:a", "la"}, {"M:mid", "mm"}}));
+      EXPECT_EQ(iterate_keys(clone_oid, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY),
+                (vec_t{{"K:a", "ka"}, {"W:a", "wa"}}));
+      EXPECT_EQ(iterate_keys(oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL),
+                (vec_t{{"L:head", "lh"}, {"M:mid", "mm"}}));
+    }
+
+    // 7. Rename preserves both trees
+    auto renamed_oid = make_oid(1);
+    {
+      CTransaction t;
+      t.collection_move_rename(coll_name, oid, coll_name, renamed_oid);
+      do_transaction(std::move(t));
+    }
+    {
+      using vec_t = std::vector<std::pair<std::string, std::string>>;
+      EXPECT_EQ(iterate_keys(renamed_oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL),
+                (vec_t{{"L:head", "lh"}, {"M:mid", "mm"}}));
+      EXPECT_EQ(iterate_keys(renamed_oid, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY),
+                (vec_t{{"K:a", "ka"}, {"W:a", "wa"}}));
+    }
+
+    // 8. omap_rmkeyrange and omap_clear operate across both trees
+    {
+      CTransaction t;
+      t.omap_rmkeyrange(coll_name, renamed_oid, "L:a", "N:");
+      do_transaction(std::move(t));
+      using vec_t = std::vector<std::pair<std::string, std::string>>;
+      EXPECT_EQ(iterate_keys(renamed_oid, CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL), vec_t{});
+      EXPECT_EQ(iterate_keys(renamed_oid, CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY),
+                (vec_t{{"K:a", "ka"}, {"W:a", "wa"}}));
+    }
+    {
+      CTransaction t;
+      std::map<std::string, bufferlist> eph_z{{"L:z", make_bl("lz")}};
+      t.omap_setkeys(coll_name, renamed_oid, eph_z, CTransaction::OMAP_HINT_EPHEMERAL);
+      do_transaction(std::move(t));
+      CTransaction t2;
+      t2.omap_clear(coll_name, renamed_oid);
+      do_transaction(std::move(t2));
+      EXPECT_TRUE(iterate_keys(renamed_oid, 0).empty());
+    }
+  });
+}
+
 TEST_P(seastore_test_t, rename)
 {
   run_async([this] {

@@ -159,7 +159,8 @@ public:
     int _omap_set_values(
       const coll_t& cid,
       const ghobject_t& oid,
-      std::map<std::string, ceph::bufferlist> &&aset);
+      std::map<std::string, ceph::bufferlist> &&aset,
+      uint32_t hint = 0);
     int _omap_set_header(
       const coll_t& cid,
       const ghobject_t& oid,
@@ -167,7 +168,8 @@ public:
     int _omap_rmkeys(
       const coll_t& cid,
       const ghobject_t& oid,
-      const omap_keys_t& aset);
+      const omap_keys_t& aset,
+      uint32_t hint = 0);
     int _omap_rmkeyrange(
       const coll_t& cid,
       const ghobject_t& oid,

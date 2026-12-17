@@ -44,6 +44,10 @@ void FLTreeOnode::Recorder::apply_value_delta(
       DEBUG("update xattr root");
       bliter.copy(sizeof(mlayout.xattr_root), (char *)&mlayout.xattr_root);
       break;
+    case delta_op_t::UPDATE_EPHEMERAL_OMAP_ROOT:
+      DEBUG("update ephemeral omap root");
+      bliter.copy(sizeof(mlayout.ephemeral_omap_root), (char *)&mlayout.ephemeral_omap_root);
+      break;
     case delta_op_t::UPDATE_OBJECT_DATA:
       DEBUG("update object data");
       bliter.copy(sizeof(mlayout.object_data), (char *)&mlayout.object_data);
@@ -117,6 +121,12 @@ void FLTreeOnode::Recorder::encode_update(
     encoded.append(
       (const char *)&layout.xattr_root,
       sizeof(layout.xattr_root));
+    break;
+  case delta_op_t::UPDATE_EPHEMERAL_OMAP_ROOT:
+    DEBUG("update ephemeral omap root");
+    encoded.append(
+      (const char *)&layout.ephemeral_omap_root,
+      sizeof(layout.ephemeral_omap_root));
     break;
   case delta_op_t::UPDATE_OBJECT_DATA:
     DEBUG("update object data");

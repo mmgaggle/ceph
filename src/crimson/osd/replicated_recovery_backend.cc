@@ -622,7 +622,8 @@ ReplicatedRecoveryBackend::build_push_op(
 	new_progress.omap_complete = false;
       }
       if (stat) {
-	stat->num_keys_recovered += push_op.omap_entries.size();
+	stat->num_keys_recovered +=
+          push_op.omap_entries.size() + push_op.ephemeral_omap_entries.size();
 	stat->num_bytes_recovered += push_op.data.length();
       }
       push_op.version = v;
@@ -791,22 +792,48 @@ ReplicatedRecoveryBackend::read_omap_for_push_op(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
+  bool normal_complete = false;
   co_await interruptor::make_interruptible(
     crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
       shard_services.get_store(pg.get_store_index()),
-      coll, ghobject_t{oid}, start_from, callback, 0, nullptr
-    ).safe_then([&new_progress](auto ret) {
-      if (ret == ObjectStore::omap_iter_ret_t::NEXT) {
-        new_progress.omap_complete = true;
-      } else {
-        new_progress.omap_complete = false;
-      }
+      coll, ghobject_t{oid}, start_from, callback,
+      CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY, nullptr
+    ).safe_then([&normal_complete](auto ret) {
+      normal_complete = (ret == ObjectStore::omap_iter_ret_t::NEXT);
     }).handle_error(
       crimson::os::FuturizedStore::Shard::read_errorator::assert_all(
         "{} ReplicatedRecoveryBackend::read_omap_for_push_op error with {}",
         std::cref(pg), oid)
     )
   );
+  if (normal_complete) {
+    auto ep_start = ObjectStore::omap_iter_seek_t::min_lower_bound();
+    std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)> ep_cb =
+      [&max_len, push_op](std::string_view key, std::string_view value)
+    {
+      uint64_t entry_size = key.size() + value.length();
+      max_len -= std::min(max_len, entry_size);
+      ceph::bufferlist bl;
+      bl.append(value);
+      push_op->ephemeral_omap_entries.emplace(key, std::move(bl));
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    };
+    co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
+        shard_services.get_store(pg.get_store_index()),
+        coll, ghobject_t{oid}, ep_start, ep_cb,
+        CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL, nullptr
+      ).safe_then([](auto) {
+      }).handle_error(
+        crimson::os::FuturizedStore::Shard::read_errorator::assert_all(
+          "{} ReplicatedRecoveryBackend::read_omap_for_push_op ephemeral error with {}",
+          std::cref(pg), oid)
+      )
+    );
+    new_progress.omap_complete = true;
+  } else {
+    new_progress.omap_complete = false;
+  }
 }
 
 std::vector<pg_shard_t>
@@ -957,12 +984,14 @@ ReplicatedRecoveryBackend::_handle_pull_response(
   bool complete = pull_info.is_complete();
   bool clear_omap = !push_op.before_progress.omap_complete;
   const auto bytes_recovered = data.length();
-  const auto keys_recovered = push_op.omap_entries.size();
+  const auto keys_recovered =
+    push_op.omap_entries.size() + push_op.ephemeral_omap_entries.size();
   co_await submit_push_data(pull_info.recovery_info,
 			    first, complete, clear_omap,
                             std::move(data_zeros), std::move(usable_intervals),
                             std::move(data), std::move(push_op.omap_header),
-                            push_op.attrset, std::move(push_op.omap_entries), &t);
+                            push_op.attrset, std::move(push_op.omap_entries),
+                            std::move(push_op.ephemeral_omap_entries), &t);
 
   pull_info.stat.num_keys_recovered += keys_recovered;
   pull_info.stat.num_bytes_recovered += bytes_recovered;
@@ -1161,7 +1190,8 @@ ReplicatedRecoveryBackend::handle_push(
     std::move(push_op.data),
     std::move(push_op.omap_header),
     push_op.attrset,
-    std::move(push_op.omap_entries), &t);
+    std::move(push_op.omap_entries),
+    std::move(push_op.ephemeral_omap_entries), &t);
 
   epoch_t epoch_frozen = pg.get_osdmap_epoch();
   DEBUGDPP("submitting transaction", pg);
@@ -1416,6 +1446,7 @@ ReplicatedRecoveryBackend::submit_push_data(
   bufferlist omap_header,
   const map<string, bufferlist, less<>> &attrs,
   map<string, bufferlist> omap_entries,
+  map<string, bufferlist> ephemeral_omap_entries,
   ObjectStore::Transaction *t)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::submit_push_data);
@@ -1452,6 +1483,10 @@ ReplicatedRecoveryBackend::submit_push_data(
 
   if (!omap_entries.empty())
     t->omap_setkeys(coll->get_cid(), ghobject_t(target_oid), omap_entries);
+  if (!ephemeral_omap_entries.empty())
+    t->omap_setkeys(coll->get_cid(), ghobject_t(target_oid),
+                    ephemeral_omap_entries,
+                    ceph::os::Transaction::OMAP_HINT_EPHEMERAL);
   if (!attrs.empty())
     t->setattrs(coll->get_cid(), ghobject_t(target_oid), attrs);
 

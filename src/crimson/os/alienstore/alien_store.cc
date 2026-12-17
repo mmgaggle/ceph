@@ -405,6 +405,16 @@ AlienStore::get_attrs(CollectionRef ch,
   });
 }
 
+static uint32_t alien_omap_flags(uint32_t op_flags) {
+  if (op_flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+    return ObjectStore::OMAP_FLAG_EPHEMERAL;
+  }
+  if (op_flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) {
+    return ObjectStore::OMAP_FLAG_NORMAL_ONLY;
+  }
+  return ObjectStore::OMAP_FLAG_ALL;
+}
+
 auto AlienStore::omap_get_values(CollectionRef ch,
                                  const ghobject_t& oid,
                                  const set<string>& keys,
@@ -413,11 +423,14 @@ auto AlienStore::omap_get_values(CollectionRef ch,
 {
   logger().debug("{}", __func__);
   assert(tp);
+  const uint32_t omap_flags = alien_omap_flags(op_flags);
   return do_with_op_gate(omap_values_t{}, [=, this] (auto &values) {
     return tp->submit(ch->get_cid().hash_to_shard(tp->size()), [=, this, &values] {
       auto c = static_cast<AlienCollection*>(ch.get());
-      return store->omap_get_values(c->collection, oid, keys,
-		                    reinterpret_cast<map<string, bufferlist>*>(&values));
+      return store->omap_get_values_ex(
+        c->collection, oid, keys,
+        reinterpret_cast<map<string, bufferlist>*>(&values),
+        omap_flags);
     }).then([&values] (int r) -> read_errorator::future<omap_values_t> {
       if (r == -ENOENT) {
         return crimson::ct_error::enoent::make();
@@ -440,11 +453,12 @@ AlienStore::omap_iterate(CollectionRef ch,
 {
   logger().debug("{} with_start", __func__);
   assert(tp);
-  return do_with_op_gate(oid, [ch, start_from, callback, this] (auto& oid) {
-    return tp->submit(ch->get_cid().hash_to_shard(tp->size()), [ch, oid, start_from, callback, this] {
+  const uint32_t omap_flags = alien_omap_flags(op_flags);
+  return do_with_op_gate(oid, [ch, start_from, callback, omap_flags, this] (auto& oid) {
+    return tp->submit(ch->get_cid().hash_to_shard(tp->size()), [ch, oid, start_from, callback, omap_flags, this] {
       auto c = static_cast<AlienCollection*>(ch.get());
-      return store->omap_iterate(
-        c->collection, oid, start_from, callback);
+      return store->omap_iterate_ex(
+        c->collection, oid, start_from, callback, omap_flags);
     }).then([] (int r)
       -> read_errorator::future<ObjectStore::omap_iter_ret_t> {
       if (r == -ENOENT) {

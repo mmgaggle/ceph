@@ -1476,6 +1476,8 @@ std::ostream& operator<<(std::ostream& out, const omap_type_t& t)
     return out << "OMAP";
   case omap_type_t::LOG:
     return out << "LOG";
+  case omap_type_t::EPHEMERAL:
+    return out << "EPHEMERAL";
   default:
     return out << "INVALID_OMAP_TYPE!";
   }

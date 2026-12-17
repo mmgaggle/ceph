@@ -1962,11 +1962,34 @@ SeaStore::Shard::omap_get_values(
     "omap_get_values",
     op_type_t::OMAP_GET_VALUES,
     op_flags,
-    [this, keys](auto &t, auto &onode)
+    [this, keys, op_flags](auto &t, auto &onode)
   {
+    if (op_flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+      return omaptree_get_values(
+        t, get_omap_root(omap_type_t::EPHEMERAL, onode), keys);
+    }
+    auto ep_root = get_omap_root(omap_type_t::EPHEMERAL, onode);
+    if ((op_flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) || ep_root.is_null()) {
+      auto root = select_log_omap_root(onode);
+      return omaptree_get_values(
+        t, std::move(root), keys);
+    }
     auto root = select_log_omap_root(onode);
     return omaptree_get_values(
-      t, std::move(root), keys);
+      t, std::move(root), keys
+    ).si_then([this, &t, keys, ep_root=std::move(ep_root)](omap_values_t normal_vals) mutable {
+      if (normal_vals.size() == keys.size()) {
+        return base_iertr::make_ready_future<omap_values_t>(std::move(normal_vals));
+      }
+      return omaptree_get_values(
+        t, std::move(ep_root), keys
+      ).si_then([normal_vals=std::move(normal_vals)](omap_values_t ep_vals) mutable {
+        for (auto& [k, v] : ep_vals) {
+          normal_vals.try_emplace(k, std::move(v));
+        }
+        return base_iertr::make_ready_future<omap_values_t>(std::move(normal_vals));
+      });
+    });
   }).finally([this] {
     assert(shard_stats.pending_read_num);
     --(shard_stats.pending_read_num);
@@ -1998,7 +2021,7 @@ SeaStore::Shard::omap_iterate(
       "omap_iterate",
       op_type_t::OMAP_ITERATE,
       op_flags,
-      [this, &start_from, callback, on_conflict, &conflict_counter](auto &t, auto &onode)
+      [this, &start_from, callback, op_flags, on_conflict, &conflict_counter](auto &t, auto &onode)
     {
       ceph_assert(conflict_counter < std::numeric_limits<uint32_t>::max());
       conflict_counter++;
@@ -2009,9 +2032,65 @@ SeaStore::Shard::omap_iterate(
 	  return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(ret);
 	}
       }
-      auto root = select_log_omap_root(onode);
-      return omaptree_iterate(
-        t, std::move(root), start_from, callback);
+      if (op_flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+        return omaptree_iterate(
+          t, get_omap_root(omap_type_t::EPHEMERAL, onode), start_from, callback);
+      }
+      auto ep_root = get_omap_root(omap_type_t::EPHEMERAL, onode);
+      if ((op_flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) || ep_root.is_null()) {
+        auto root = select_log_omap_root(onode);
+        return omaptree_iterate(
+          t, std::move(root), start_from, callback);
+      }
+      return seastar::do_with(
+        std::vector<std::pair<std::string, std::string>>(),
+        start_from,
+        size_t(0),
+        [this, &t, &onode, &start_from, callback,
+         ep_root=std::move(ep_root)](
+          auto &ep_entries, auto &ep_start, auto &ep_idx) mutable
+      {
+        return omaptree_iterate(
+          t, std::move(ep_root), ep_start,
+          [&ep_entries](std::string_view k, std::string_view v) {
+            ep_entries.emplace_back(std::string(k), std::string(v));
+            return ObjectStore::omap_iter_ret_t::NEXT;
+          }
+        ).si_then([this, &t, &onode, &start_from, callback,
+                   &ep_entries, &ep_idx](auto) mutable {
+          auto merged_cb = [&ep_entries, &ep_idx, callback](
+              std::string_view k, std::string_view v) {
+            while (ep_idx < ep_entries.size() && ep_entries[ep_idx].first < k) {
+              auto r = callback(ep_entries[ep_idx].first, ep_entries[ep_idx].second);
+              ++ep_idx;
+              if (r == ObjectStore::omap_iter_ret_t::STOP) {
+                return ObjectStore::omap_iter_ret_t::STOP;
+              }
+            }
+            if (ep_idx < ep_entries.size() && ep_entries[ep_idx].first == k) {
+              ++ep_idx;
+            }
+            return callback(k, v);
+          };
+          auto root = select_log_omap_root(onode);
+          return omaptree_iterate(
+            t, std::move(root), start_from, std::move(merged_cb)
+          ).si_then([&ep_entries, &ep_idx, callback](auto ret) {
+            if (ret == ObjectStore::omap_iter_ret_t::STOP) {
+              return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(ret);
+            }
+            while (ep_idx < ep_entries.size()) {
+              auto r = callback(ep_entries[ep_idx].first, ep_entries[ep_idx].second);
+              ++ep_idx;
+              if (r == ObjectStore::omap_iter_ret_t::STOP) {
+                return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(r);
+              }
+            }
+            return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(
+              ObjectStore::omap_iter_ret_t::NEXT);
+          });
+        });
+      });
     }).finally([this] {
       assert(shard_stats.pending_read_num);
       --(shard_stats.pending_read_num);
@@ -2617,7 +2696,10 @@ SeaStore::Shard::_do_transaction_step(
       {
         std::map<std::string, ceph::bufferlist> aset;
         i.decode_attrset(aset);
-	auto root = select_log_omap_root(*onode);
+        const bool ephemeral = (op->hint & Transaction::OMAP_HINT_EPHEMERAL) != 0;
+	auto root = ephemeral
+          ? get_omap_root(omap_type_t::EPHEMERAL, *onode)
+          : select_log_omap_root(*onode);
         DEBUGT("op OMAP_SETKEYS, oid={}, omap size={}, type={} ...",
                *ctx.transaction, oid, aset.size(), root.get_type());
         return omaptree_set_keys(
@@ -2638,7 +2720,10 @@ SeaStore::Shard::_do_transaction_step(
       {
         omap_keys_t keys;
         i.decode_keyset(keys);
-	auto root = select_log_omap_root(*onode);
+        const bool ephemeral = (op->hint & Transaction::OMAP_HINT_EPHEMERAL) != 0;
+	auto root = ephemeral
+          ? get_omap_root(omap_type_t::EPHEMERAL, *onode)
+          : select_log_omap_root(*onode);
         DEBUGT("op OMAP_RMKEYS, oid={}, omap size={}, type={} ...",
                *ctx.transaction, oid, keys.size(), root.get_type());
         return omaptree_rm_keys(
@@ -2659,7 +2744,18 @@ SeaStore::Shard::_do_transaction_step(
           *ctx.transaction,
           std::move(root),
           *onode,
-          std::move(first), std::move(last));
+          first, last
+        ).si_then([this, &ctx, &onode, first=std::move(first), last=std::move(last)]() mutable {
+          auto ep_root = get_omap_root(omap_type_t::EPHEMERAL, *onode);
+          if (ep_root.is_null()) {
+            return base_iertr::now();
+          }
+          return omaptree_rm_keyrange(
+            *ctx.transaction,
+            std::move(ep_root),
+            *onode,
+            std::move(first), std::move(last));
+        });
       }
       case Transaction::OP_OMAP_CLEAR:
       {
@@ -2801,9 +2897,11 @@ void rename_onode_omap_metadata(
 
   auto omap_root = rename_root(omap_type_t::OMAP);
   auto xattr_root = rename_root(omap_type_t::XATTR);
+  auto ephemeral_root = rename_root(omap_type_t::EPHEMERAL);
 
   dst.update_omap_root(t, omap_root);
   dst.update_xattr_root(t, xattr_root);
+  dst.update_ephemeral_omap_root(t, ephemeral_root);
 }
 }
 
@@ -2880,6 +2978,10 @@ SeaStore::Shard::_remove(
     *ctx.transaction,
     get_omap_root(omap_type_t::OMAP, *onode)
   ).si_then([this, &ctx, &onode] {
+    return omaptree_clear_no_onode(
+      *ctx.transaction,
+      get_omap_root(omap_type_t::EPHEMERAL, *onode));
+  }).si_then([this, &ctx, &onode] {
     return omaptree_clear_no_onode(
       *ctx.transaction,
       get_omap_root(omap_type_t::XATTR, *onode));
@@ -3021,6 +3123,12 @@ SeaStore::Shard::_clone(
       omap_type_t::OMAP,
       onode.is_head() ? d_onode : onode,
       onode.is_head() ? onode : d_onode);
+  }).si_then([&ctx, &onode, &d_onode, this] {
+    return omaptree_clone(
+      *ctx.transaction,
+      omap_type_t::EPHEMERAL,
+      onode.is_head() ? d_onode : onode,
+      onode.is_head() ? onode : d_onode);
   });
 }
 
@@ -3138,6 +3246,12 @@ SeaStore::Shard::_omap_clear(
     return omaptree_clear(
       *ctx.transaction,
       get_omap_root(omap_type_t::OMAP, onode),
+      onode
+    );
+  }).si_then([this, &ctx, &onode] {
+    return omaptree_clear(
+      *ctx.transaction,
+      get_omap_root(omap_type_t::EPHEMERAL, onode),
       onode
     );
   });
@@ -4002,6 +4116,8 @@ void omaptree_update_root(
     onode.update_omap_root(t, root);
   } else if (root.get_type() == omap_type_t::XATTR) {
     onode.update_xattr_root(t, root);
+  } else if (root.get_type() == omap_type_t::EPHEMERAL) {
+    onode.update_ephemeral_omap_root(t, root);
   } else {
     assert(root.get_type() == omap_type_t::LOG);
     onode.update_omap_root(t, root);

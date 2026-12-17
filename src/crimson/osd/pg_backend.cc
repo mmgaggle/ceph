@@ -1482,11 +1482,12 @@ maybe_get_omap_vals_by_keys(
   crimson::os::BackendStore store,
   const crimson::os::CollectionRef& coll,
   const object_info_t& oi,
-  const std::set<std::string>& keys_to_get)
+  const std::set<std::string>& keys_to_get,
+  uint32_t op_flags = 0)
 {
   if (oi.is_omap()) {
     return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{oi.soid}, keys_to_get, 0);
+      store, coll, ghobject_t{oi.soid}, keys_to_get, op_flags);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
@@ -1504,11 +1505,12 @@ maybe_do_omap_iterate(
   const crimson::os::CollectionRef& coll,
   const object_info_t& oi,
   ObjectStore::omap_iter_seek_t start_from,
-  omap_iterate_cb_t callback)
+  omap_iterate_cb_t callback,
+  uint32_t op_flags = 0)
 {
   if (oi.is_omap()) {
     return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
-      store, coll, ghobject_t{oi.soid}, start_from, callback, 0, nullptr);
+      store, coll, ghobject_t{oi.soid}, start_from, callback, op_flags, nullptr);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
@@ -1602,7 +1604,9 @@ PGBackend::omap_get_keys(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
+  const uint32_t omap_flags =
+    osd_op.op.flags & (CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL | CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback, omap_flags
   ).safe_then([&delta_stats, &osd_op, &result, &num, &truncated](auto ret){
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
@@ -1745,7 +1749,9 @@ PGBackend::omap_get_vals(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
+  const uint32_t omap_flags =
+    osd_op.op.flags & (CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL | CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback, omap_flags
   ).safe_then([&osd_op, &delta_stats, &result, &num, &truncated](auto ret) {
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
@@ -1781,7 +1787,9 @@ PGBackend::omap_get_vals_by_keys(
   }
   delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
   delta_stats.num_rd++;
-  return maybe_get_omap_vals_by_keys(store, coll, os.oi, keys_to_get)
+  const uint32_t omap_flags =
+    osd_op.op.flags & (CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL | CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+  return maybe_get_omap_vals_by_keys(store, coll, os.oi, keys_to_get, omap_flags)
   .safe_then_interruptible(
     [&osd_op] (crimson::os::FuturizedStore::Shard::omap_values_t&& vals) {
       encode(vals, osd_op.outdata);
@@ -1858,10 +1866,15 @@ PGBackend::omap_set_vals(
     throw crimson::osd::invalid_argument{};
   }
 
+  uint32_t omap_hint = ceph::os::Transaction::OMAP_HINT_NONE;
+  if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+    omap_hint |= ceph::os::Transaction::OMAP_HINT_EPHEMERAL;
+  }
+
   return interruptor::make_interruptible(
     omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
   ).safe_then_interruptible([this, &os, &txn, &osd_op_params, &delta_stats,
-                             max_key_len, max_kv_len,
+                             max_key_len, max_kv_len, omap_hint,
                              to_set_bl=std::move(to_set_bl)](
       store_kv_limits_t limits) mutable -> omap_set_ierrorator::future<> {
     // A store transaction cannot fail, so reject an entry that the
@@ -1878,7 +1891,7 @@ PGBackend::omap_set_vals(
     }
 
     maybe_create_new_object(os, txn, delta_stats);
-    txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
+    txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl, omap_hint);
     osd_op_params.clean_regions.mark_omap_dirty();
     delta_stats.num_wr++;
     delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
@@ -1959,7 +1972,14 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_key(
   } catch (buffer::error& e) {
     throw crimson::osd::invalid_argument{};
   }
-  txn.omap_rmkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_rm_bl);
+  uint32_t omap_hint = ceph::os::Transaction::OMAP_HINT_NONE;
+  if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+    omap_hint |= ceph::os::Transaction::OMAP_HINT_EPHEMERAL;
+  }
+  if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE) {
+    omap_hint |= ceph::os::Transaction::OMAP_HINT_SINGLE_DELETE;
+  }
+  txn.omap_rmkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_rm_bl, omap_hint);
   osd_op_params.clean_regions.mark_omap_dirty();
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();

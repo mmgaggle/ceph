@@ -2342,6 +2342,7 @@ enum class omap_type_t : uint8_t {
   XATTR = 0,
   OMAP,
   LOG,
+  EPHEMERAL,
   NONE
 };
 std::ostream &operator<<(std::ostream &out, const omap_type_t &type);

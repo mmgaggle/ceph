@@ -505,9 +505,19 @@ auto CyanStore::Shard::omap_get_values(
     return crimson::ct_error::enoent::make();
   }
   omap_values_t values;
+  const bool ephemeral_only = (op_flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) != 0;
+  const bool normal_only = (op_flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) != 0;
   for (auto& key : keys) {
-    if (auto found = o->omap.find(key); found != o->omap.end()) {
-      values.insert(*found);
+    if (!ephemeral_only) {
+      if (auto found = o->omap.find(key); found != o->omap.end()) {
+        values.insert(*found);
+        continue;
+      }
+    }
+    if (!normal_only) {
+      if (auto found = o->ephemeral_omap.find(key); found != o->ephemeral_omap.end()) {
+        values.insert(*found);
+      }
     }
   }
   return seastar::make_ready_future<omap_values_t>(std::move(values));
@@ -529,16 +539,44 @@ auto CyanStore::Shard::omap_iterate(
   if (!o) {
     return crimson::ct_error::enoent::make();
   }
+  auto seek_map = [&](std::map<std::string, bufferlist>& m) {
+    return (start_from.seek_type == ObjectStore::omap_iter_seek_t::LOWER_BOUND) ?
+            m.lower_bound(start_from.seek_position) :
+            m.upper_bound(start_from.seek_position);
+  };
   auto ret = ObjectStore::omap_iter_ret_t::NEXT;
-  auto i = (start_from.seek_type == ObjectStore::omap_iter_seek_t::LOWER_BOUND) ?
-            o->omap.lower_bound(start_from.seek_position) :
-            o->omap.upper_bound(start_from.seek_position);
-  for (; i != o->omap.end(); ++i) {
-    ceph::bufferlist bl = i->second;
-    std::string result(bl.c_str(), bl.length());
-    ret = callback(i->first, result);
-    if (ret == ObjectStore::omap_iter_ret_t::STOP)
-      break;
+  const bool ephemeral_only = (op_flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) != 0;
+  const bool normal_only = (op_flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) != 0;
+  if (ephemeral_only || normal_only || o->ephemeral_omap.empty()) {
+    auto& m = ephemeral_only ? o->ephemeral_omap : o->omap;
+    for (auto i = seek_map(m); i != m.end(); ++i) {
+      ceph::bufferlist bl = i->second;
+      std::string result(bl.c_str(), bl.length());
+      ret = callback(i->first, result);
+      if (ret == ObjectStore::omap_iter_ret_t::STOP)
+        break;
+    }
+  } else {
+    auto it_n = seek_map(o->omap);
+    auto it_e = seek_map(o->ephemeral_omap);
+    while (it_n != o->omap.end() || it_e != o->ephemeral_omap.end()) {
+      bool use_e = false;
+      if (it_n == o->omap.end()) {
+        use_e = true;
+      } else if (it_e != o->ephemeral_omap.end() && it_e->first < it_n->first) {
+        use_e = true;
+      }
+      auto& chosen = use_e ? it_e : it_n;
+      ceph::bufferlist bl = chosen->second;
+      std::string result(bl.c_str(), bl.length());
+      ret = callback(chosen->first, result);
+      if (ret == ObjectStore::omap_iter_ret_t::STOP)
+        break;
+      if (!use_e && it_e != o->ephemeral_omap.end() && it_e->first == it_n->first) {
+        ++it_e;
+      }
+      ++chosen;
+    }
   }
   return read_errorator::make_ready_future<ObjectStore::omap_iter_ret_t>(ret);
 }
@@ -702,7 +740,7 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
         ghobject_t oid = i.get_oid(op->oid);
         std::map<std::string, ceph::bufferlist> aset;
         i.decode_attrset(aset);
-        r = _omap_set_values(cid, oid, std::move(aset));
+        r = _omap_set_values(cid, oid, std::move(aset), op->hint);
       }
       break;
       case Transaction::OP_OMAP_SETHEADER:
@@ -720,7 +758,7 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
 	const ghobject_t &oid = i.get_oid(op->oid);
 	omap_keys_t keys;
 	i.decode_keyset(keys);
-	r = _omap_rmkeys(cid, oid, keys);
+	r = _omap_rmkeys(cid, oid, keys, op->hint);
       }
       break;
       case Transaction::OP_OMAP_RMKEYRANGE:
@@ -850,6 +888,7 @@ int CyanStore::Shard::_omap_clear(
     return -ENOENT;
   }
   o->omap.clear();
+  o->ephemeral_omap.clear();
   o->omap_header.clear();
   return 0;
 }
@@ -857,19 +896,22 @@ int CyanStore::Shard::_omap_clear(
 int CyanStore::Shard::_omap_set_values(
   const coll_t& cid,
   const ghobject_t& oid,
-  std::map<std::string, ceph::bufferlist> &&aset)
+  std::map<std::string, ceph::bufferlist> &&aset,
+  uint32_t hint)
 {
   logger().debug(
-    "{} {} {} {} keys",
-    __func__, cid, oid, aset.size());
+    "{} {} {} {} keys hint={}",
+    __func__, cid, oid, aset.size(), hint);
 
   auto c = _get_collection(cid);
   if (!c)
     return -ENOENT;
 
   ObjectRef o = c->get_or_create_object(oid);
+  auto& target = (hint & ceph::os::Transaction::OMAP_HINT_EPHEMERAL)
+    ? o->ephemeral_omap : o->omap;
   for (auto&& [key, val]: aset) {
-    o->omap.insert_or_assign(std::move(key), std::move(val));
+    target.insert_or_assign(std::move(key), std::move(val));
   }
   return 0;
 }
@@ -895,19 +937,22 @@ int CyanStore::Shard::_omap_set_header(
 int CyanStore::Shard::_omap_rmkeys(
   const coll_t& cid,
   const ghobject_t& oid,
-  const omap_keys_t& aset)
+  const omap_keys_t& aset,
+  uint32_t hint)
 {
   logger().debug(
-    "{} {} {} {} keys",
-    __func__, cid, oid, aset.size());
+    "{} {} {} {} keys hint={}",
+    __func__, cid, oid, aset.size(), hint);
 
   auto c = _get_collection(cid);
   if (!c)
     return -ENOENT;
 
   ObjectRef o = c->get_or_create_object(oid);
+  auto& target = (hint & ceph::os::Transaction::OMAP_HINT_EPHEMERAL)
+    ? o->ephemeral_omap : o->omap;
   for (auto &i: aset) {
-    o->omap.erase(i);
+    target.erase(i);
   }
   return 0;
 }
@@ -930,6 +975,9 @@ int CyanStore::Shard::_omap_rmkeyrange(
   for (auto i = o->omap.lower_bound(first);
        i != o->omap.end() && i->first < last;
        o->omap.erase(i++));
+  for (auto i = o->ephemeral_omap.lower_bound(first);
+       i != o->ephemeral_omap.end() && i->first < last;
+       o->ephemeral_omap.erase(i++));
   return 0;
 }
 
@@ -977,6 +1025,7 @@ int CyanStore::Shard::_clone(
 
   no->omap_header = oo->omap_header;
   no->omap = oo->omap;
+  no->ephemeral_omap = oo->ephemeral_omap;
   no->xattr = oo->xattr;
   return 0;
 }

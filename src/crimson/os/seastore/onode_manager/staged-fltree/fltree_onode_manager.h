@@ -53,6 +53,9 @@ struct FakeOnode final : Onode {
   void update_xattr_root(Transaction &, omap_root_t &root) final {
     ceph_abort("impossible");
   }
+  void update_ephemeral_omap_root(Transaction &, omap_root_t &root) final {
+    ceph_abort("impossible");
+  }
   void update_object_data(Transaction &, object_data_t &data) final {
     ceph_abort("impossible");
   }
@@ -109,6 +112,7 @@ struct FLTreeOnode final : Onode, Value {
       UPDATE_ONODE_SIZE,
       UPDATE_OMAP_ROOT,
       UPDATE_XATTR_ROOT,
+      UPDATE_EPHEMERAL_OMAP_ROOT,
       UPDATE_OBJECT_DATA,
       UPDATE_OBJECT_INFO,
       UPDATE_SNAPSET,
@@ -165,6 +169,8 @@ struct FLTreeOnode final : Onode, Value {
     update_omap_root(t, root);
     root.type = omap_type_t::XATTR;
     update_xattr_root(t, root);
+    root.type = omap_type_t::EPHEMERAL;
+    update_ephemeral_omap_root(t, root);
     root.type = omap_type_t::LOG;
     return fake_onode;
   }
@@ -183,6 +189,7 @@ struct FLTreeOnode final : Onode, Value {
     std::swap(mlayout.object_data, o_mlayout.object_data);
     std::swap(mlayout.omap_root, o_mlayout.omap_root);
     std::swap(mlayout.xattr_root, o_mlayout.xattr_root);
+    std::swap(mlayout.ephemeral_omap_root, o_mlayout.ephemeral_omap_root);
     if (recorder) {
       recorder->encode_update(
 	payload_mut, Recorder::delta_op_t::UPDATE_OBJECT_DATA);
@@ -190,6 +197,8 @@ struct FLTreeOnode final : Onode, Value {
 	payload_mut, Recorder::delta_op_t::UPDATE_OMAP_ROOT);
       recorder->encode_update(
 	payload_mut, Recorder::delta_op_t::UPDATE_XATTR_ROOT);
+      recorder->encode_update(
+	payload_mut, Recorder::delta_op_t::UPDATE_EPHEMERAL_OMAP_ROOT);
     }
     if (o_recorder) {
       o_recorder->encode_update(
@@ -198,6 +207,8 @@ struct FLTreeOnode final : Onode, Value {
 	o_payload_mut, Recorder::delta_op_t::UPDATE_OMAP_ROOT);
       o_recorder->encode_update(
 	o_payload_mut, Recorder::delta_op_t::UPDATE_XATTR_ROOT);
+      o_recorder->encode_update(
+	o_payload_mut, Recorder::delta_op_t::UPDATE_EPHEMERAL_OMAP_ROOT);
     }
   }
 
@@ -284,6 +295,21 @@ struct FLTreeOnode final : Onode, Value {
 	if (recorder) {
 	  recorder->encode_update(
 	    payload_mut, Recorder::delta_op_t::UPDATE_XATTR_ROOT);
+	}
+    });
+  }
+
+  void update_ephemeral_omap_root(Transaction &t, omap_root_t &eroot) final {
+    assert(eroot.get_type() == omap_type_t::EPHEMERAL);
+    with_mutable_layout(
+      t,
+      [&eroot](NodeExtentMutable &payload_mut, Recorder *recorder) {
+	auto &mlayout = *reinterpret_cast<onode_layout_t*>(
+	  payload_mut.get_write());
+	mlayout.ephemeral_omap_root.update(eroot);
+	if (recorder) {
+	  recorder->encode_update(
+	    payload_mut, Recorder::delta_op_t::UPDATE_EPHEMERAL_OMAP_ROOT);
 	}
     });
   }

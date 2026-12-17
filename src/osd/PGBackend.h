@@ -475,12 +475,30 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      ///^ [in] where the iterator should point to at the beginning
      const OmapIterFunction &f ///< [in] function to call for each key/value pair
    ) = 0;
+   virtual int omap_iterate_ex(
+     ObjectStore::CollectionHandle &c_,
+     const ghobject_t &oid,
+     const ObjectStore::omap_iter_seek_t &start_from,
+     const OmapIterFunction &f,
+     uint32_t flags
+   ) {
+     return omap_iterate(c_, oid, start_from, f);
+   }
    virtual int omap_get_values(
      ObjectStore::CollectionHandle &c_, ///< [in] collection
      const ghobject_t &oid, ///< [in] object
      const std::set<std::string> &keys, ///< [in] keys to get
      std::map<std::string, ceph::buffer::list> *out ///< [out] returned key/values
    ) = 0;
+   virtual int omap_get_values_ex(
+     ObjectStore::CollectionHandle &c_,
+     const ghobject_t &oid,
+     const std::set<std::string> &keys,
+     std::map<std::string, ceph::buffer::list> *out,
+     uint32_t flags
+   ) {
+     return omap_get_values(c_, oid, keys, out);
+   }
    virtual int omap_get_header(
      ObjectStore::CollectionHandle &c_, ///< [in] Collection containing oid
      const ghobject_t &oid, ///< [in] Object containing omap

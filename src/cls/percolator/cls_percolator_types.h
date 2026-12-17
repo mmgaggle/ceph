@@ -452,6 +452,13 @@ struct LockRecord {
   uint32_t seq_count = 0;      // SEQ_HEAD: number of entries
   std::string seq_prefix;      // SEQ_HEAD: entry key prefix
   std::string seq_ref;         // SEQ_ENTRY: the sequence key
+  // struct_v 3 (compat 1, or 2 if seq_role != SEQ_NONE): true when
+  // check_txn_status overwrote this lock in place, disabling RocksDB
+  // SingleDelete when the lock is later removed.
+  bool overwritten = false;
+  // Transient (never serialized): true if read_lock() found a pre-upgrade or
+  // raw omap_set L: entry in normal OMAP rather than ephemeral OMAP.
+  bool legacy_normal_omap = false;
 
   // For get_lock: keeps the secondaries (needed for Async Commit recovery)
   // but never leaks the uncommitted short_value payload.
@@ -487,8 +494,9 @@ struct LockRecord {
   }
 
   void encode(ceph::bufferlist& bl) const {
-    const uint8_t v = (seq_role != SEQ_NONE) ? 2 : 1;
-    wire::encode_envelope(bl, v, v, [&](ceph::bufferlist& b) {
+    const uint8_t compat_v = (seq_role != SEQ_NONE) ? 2 : 1;
+    const uint8_t v = overwritten ? 3 : compat_v;
+    wire::encode_envelope(bl, v, compat_v, [&](ceph::bufferlist& b) {
       primary.encode(b);
       wire::put_u64(b, start_ts);
       wire::put_u64(b, ttl_ms);
@@ -508,15 +516,20 @@ struct LockRecord {
         wire::put_str(b, seq_prefix);
         wire::put_str(b, seq_ref);
       }
+      if (v >= 3) {
+        wire::put_bool(b, overwritten);
+      }
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 3, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
       seq_role = SEQ_NONE;
       seq_first = 0;
       seq_count = 0;
       seq_prefix.clear();
       seq_ref.clear();
+      overwritten = false;
+      legacy_normal_omap = false;
       uint32_t nsec = 0;
       if (!primary.decode(b) ||
           !wire::get_u64(b, start_ts) ||
@@ -540,6 +553,11 @@ struct LockRecord {
             !wire::get_u64(b, seq_first) || !wire::get_u32(b, seq_count) ||
             seq_count > kMaxSeqAppend ||
             !wire::get_str(b, seq_prefix) || !wire::get_str(b, seq_ref)) {
+          return false;
+        }
+      }
+      if (v >= 3) {
+        if (!wire::get_bool(b, overwritten)) {
           return false;
         }
       }

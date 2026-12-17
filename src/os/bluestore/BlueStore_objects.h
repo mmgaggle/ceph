@@ -1032,6 +1032,14 @@ namespace bluestore {
       calc_omap_tail(onode.flags, this, out);
     }
 
+    void get_ephemeral_omap_header(std::string* out) const;
+    void get_ephemeral_omap_key(const std::string& key, std::string* out) const;
+    void get_ephemeral_omap_tail(std::string* out) const;
+    void rewrite_ephemeral_omap_key(const std::string& old, std::string* out) const;
+    static constexpr size_t calc_userkey_offset_in_ephemeral_omap_key() {
+      return sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t) + 1;
+    }
+
     void rewrite_omap_key(const std::string& old, std::string *out);
     size_t calc_userkey_offset_in_omap_key() const;
     void decode_omap_key(const std::string& key, std::string *user_key);

@@ -41,11 +41,6 @@
 
 #include "objclass/objclass.h"
 #include "osd/osd_types.h"
-#ifdef WITH_CRIMSON
-#include "crimson/common/config_proxy.h"
-#else
-#include "common/config_proxy.h"
-#endif
 #include "cls/percolator/cls_percolator_types.h"
 
 CLS_VER(1, 0)
@@ -307,16 +302,27 @@ std::string dir_omap_key(const std::string& key) {
 
 int read_lock(cls_method_context_t hctx, const std::string& key,
               LockRecord& out_lock, bool& exists) {
+  const std::string lkey = lock_omap_key(key);
   bufferlist bl;
-  int r = cls_cxx_map_get_val(hctx, lock_omap_key(key), &bl);
+  bool from_normal = false;
+  int r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
   if (r == -ENOENT || r == -ENODATA) {
-    exists = false;
-    return 0;
+    // Fallback for rolling upgrades (pre-existing L: locks written to normal
+    // OMAP before upgrading) and direct raw omap_set callers.
+    r = cls_cxx_map_get_val_flags(hctx, lkey, &bl,
+                                  CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
+    if (r == -ENOENT || r == -ENODATA) {
+      exists = false;
+      return 0;
+    }
+    from_normal = true;
   }
   if (r < 0) return r;
   if (!wire::decode_full(bl, out_lock)) {
     return -EIO;
   }
+  out_lock.legacy_normal_omap = from_normal;
   exists = true;
   return 0;
 }
@@ -325,13 +331,27 @@ int write_lock(cls_method_context_t hctx, const std::string& key,
                const LockRecord& lock) {
   bufferlist bl;
   lock.encode(bl);
-  return cls_cxx_map_set_val(hctx, lock_omap_key(key), &bl);
+  const uint32_t flags = lock.legacy_normal_omap ? 0 : CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL;
+  return cls_cxx_map_set_val_flags(hctx, lock_omap_key(key), &bl, flags);
+}
+
+int remove_lock(cls_method_context_t hctx, const std::string& key,
+                const LockRecord& lock) {
+  if (lock.legacy_normal_omap) {
+    return cls_cxx_map_remove_key_flags(hctx, lock_omap_key(key), 0);
+  }
+  uint32_t flags = CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL;
+  if (!lock.overwritten) {
+    flags |= CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE;
+  }
+  return cls_cxx_map_remove_key_flags(hctx, lock_omap_key(key), flags);
 }
 
 int read_write_at(cls_method_context_t hctx, const std::string& key,
                   uint64_t ts, WriteRecord& out_w, bool& exists) {
   bufferlist bl;
-  int r = cls_cxx_map_get_val(hctx, write_omap_key(key, ts), &bl);
+  int r = cls_cxx_map_get_val_flags(hctx, write_omap_key(key, ts), &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) {
     exists = false;
     return 0;
@@ -382,7 +402,8 @@ DirMarker decode_dir_marker(const bufferlist& bl) {
 int read_dir_marker(cls_method_context_t hctx, const std::string& key,
                     DirMarker& out, bool& listed) {
   bufferlist bl;
-  int r = cls_cxx_map_get_val(hctx, dir_omap_key(key), &bl);
+  int r = cls_cxx_map_get_val_flags(hctx, dir_omap_key(key), &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) {
     listed = false;
     out = DirMarker{};
@@ -425,7 +446,8 @@ int put_write_at(cls_method_context_t hctx, const std::string& key,
   // ROLLBACK and LOCK records do not change which data version is the newest;
   // only make sure the key is listed.
   bufferlist cur;
-  r = cls_cxx_map_get_val(hctx, dir_omap_key(key), &cur);
+  r = cls_cxx_map_get_val_flags(hctx, dir_omap_key(key), &cur,
+                                CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) {
     return write_dir_marker(hctx, key, 0);
   }
@@ -444,7 +466,8 @@ int visit_writes_desc(cls_method_context_t hctx, const std::string& key,
   uint32_t steps = 0;
   while (more) {
     std::map<std::string, bufferlist> vals;
-    int r = cls_cxx_map_get_vals(hctx, start_after, pfx, batch_size, &vals, &more);
+    int r = cls_cxx_map_get_vals_flags(hctx, start_after, pfx, batch_size, &vals, &more,
+                                       CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
     if (r == -ENOENT || r == -ENODATA) return 0;
     if (r < 0) return r;
     if (vals.empty()) break;
@@ -512,7 +535,8 @@ int load_data_version(cls_method_context_t hctx, const std::string& key, uint64_
     out_val = w.short_value;
     return 0;
   }
-  int r = cls_cxx_map_get_val(hctx, data_omap_key(key, w.start_ts), &out_val);
+  int r = cls_cxx_map_get_val_flags(hctx, data_omap_key(key, w.start_ts), &out_val,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) {
     return -EIO;
   }
@@ -602,7 +626,8 @@ int resolve_visible_value(cls_method_context_t hctx, const std::string& key,
 int read_gc_safe_point(cls_method_context_t hctx, uint64_t& out_safe_point) {
   out_safe_point = 0;
   bufferlist bl;
-  int r = cls_cxx_map_get_val(hctx, kGcSafePointKey, &bl);
+  int r = cls_cxx_map_get_val_flags(hctx, kGcSafePointKey, &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) return 0;
   if (r < 0) return r;
   auto it = bl.cbegin();
@@ -639,10 +664,13 @@ struct AgeLimits {
 };
 
 AgeLimits age_limits(cls_method_context_t hctx) {
-  const auto& conf = cls_get_config(hctx);
+  uint64_t age_s = 0;
+  uint64_t margin_s = 0;
+  cls_get_config_uint64(hctx, "osd_percolator_max_txn_age", &age_s);
+  cls_get_config_uint64(hctx, "osd_percolator_gc_safety_margin", &margin_s);
   AgeLimits l;
-  l.max_age_ms = conf.get_val<uint64_t>("osd_percolator_max_txn_age") * 1000ULL;
-  l.margin_ms = conf.get_val<uint64_t>("osd_percolator_gc_safety_margin") * 1000ULL;
+  l.max_age_ms = age_s * 1000ULL;
+  l.margin_ms = margin_s * 1000ULL;
   return l;
 }
 
@@ -738,7 +766,8 @@ int is_percolator_object(cls_method_context_t hctx, bool& out) {
   {
     std::map<std::string, bufferlist> vals;
     bool more = false;
-    r = cls_cxx_map_get_vals(hctx, "", "K:", 1, &vals, &more);
+    r = cls_cxx_map_get_vals_flags(hctx, "", "K:", 1, &vals, &more,
+                                   CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
     if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
     if (r >= 0 && !vals.empty()) {
       const bufferlist& bl = vals.begin()->second;
@@ -752,7 +781,8 @@ int is_percolator_object(cls_method_context_t hctx, bool& out) {
   {
     std::map<std::string, bufferlist> vals;
     bool more = false;
-    r = cls_cxx_map_get_vals(hctx, "", "L:", 1, &vals, &more);
+    r = cls_cxx_map_get_vals_flags(hctx, "", "L:", 1, &vals, &more,
+                                   CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
     if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
     if (r >= 0 && !vals.empty()) {
       LockRecord lk;
@@ -789,8 +819,8 @@ int stamp_gc_safe_point(cls_method_context_t hctx, uint64_t safe_point, bool col
 // The removal horizon and clock allowance in force on this OSD (see
 // kRemovalHorizonMs).
 void removal_horizon(cls_method_context_t hctx, uint64_t& horizon_ms, uint64_t& allowance_ms) {
-  const uint64_t debug_s =
-      cls_get_config(hctx).get_val<uint64_t>("osd_percolator_debug_removal_horizon");
+  uint64_t debug_s = 0;
+  cls_get_config_uint64(hctx, "osd_percolator_debug_removal_horizon", &debug_s);
   if (debug_s > 0) {
     horizon_ms = allowance_ms = debug_s * 1000ULL;
   } else {
@@ -843,10 +873,13 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
   if (r < 0) return r;
   if (has_lock && lk.start_ts == start_ts) {
     if (!lock_type_known(lk)) return -EIO; // not ours to interpret
-    r = cls_cxx_map_remove_key(hctx, lock_omap_key(key));
+    r = remove_lock(hctx, key, lk);
     if (r < 0 && r != -ENOENT) return r;
-    int dr = cls_cxx_map_remove_key(hctx, data_omap_key(key, start_ts));
-    if (dr < 0 && dr != -ENOENT) return dr;
+    if (lk.lock_type == LOCK_PUT && !lk.has_short_value) {
+      int dr = cls_cxx_map_remove_key_flags(hctx, data_omap_key(key, start_ts),
+                                            CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE);
+      if (dr < 0 && dr != -ENOENT) return dr;
+    }
   }
 
   // Overlapped Rollback protection: preserve any committed WriteRecord sitting at start_ts.
@@ -886,7 +919,7 @@ int apply_commit_locked_key(cls_method_context_t hctx, const std::string& key,
     overlap = true;
   }
 
-  r = cls_cxx_map_remove_key(hctx, lock_omap_key(key));
+  r = remove_lock(hctx, key, lk);
   if (r < 0 && r != -ENOENT) return r;
 
   WriteRecord w;
@@ -983,7 +1016,8 @@ bool seq_layouts_conflict(const SeqLayout& x, const SeqLayout& y) {
 int read_registry(cls_method_context_t hctx, const std::string& seq_key,
                   SeqRegistry& out, bool& exists) {
   bufferlist bl;
-  int r = cls_cxx_map_get_val(hctx, registry_omap_key(seq_key), &bl);
+  int r = cls_cxx_map_get_val_flags(hctx, registry_omap_key(seq_key), &bl,
+                                    CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
   if (r == -ENOENT || r == -ENODATA) {
     exists = false;
     return 0;
@@ -1402,7 +1436,8 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     bool more = true;
     while (more && !layout_overlap) {
       std::map<std::string, bufferlist> vals;
-      int r = cls_cxx_map_get_vals(hctx, start_after, "R:", 256, &vals, &more);
+      int r = cls_cxx_map_get_vals_flags(hctx, start_after, "R:", 256, &vals, &more,
+                                         CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
       if (r == -ENOENT || r == -ENODATA) break;
       if (r < 0) return r;
       if (vals.empty()) break;
@@ -2227,7 +2262,8 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
     uint32_t steps = 0;
     while (more) {
       std::map<std::string, bufferlist> lvals;
-      int r = cls_cxx_map_get_vals(hctx, start_after, "L:", 256, &lvals, &more);
+      int r = cls_cxx_map_get_vals_flags(hctx, start_after, "L:", 256, &lvals, &more,
+                                         CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
       if (r == -ENOENT || r == -ENODATA) break;
       if (r < 0) return r;
       if (lvals.empty()) break;
@@ -2271,7 +2307,8 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
   uint64_t total_bytes = 0;
   while (more && !stopped) {
     std::map<std::string, bufferlist> dvals;
-    int r = cls_cxx_map_get_vals(hctx, start_after, dpfx, 256, &dvals, &more);
+    int r = cls_cxx_map_get_vals_flags(hctx, start_after, dpfx, 256, &dvals, &more,
+                                       CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
     if (r == -ENOENT || r == -ENODATA) break;
     if (r < 0) return r;
     if (dvals.empty()) break;
@@ -2393,6 +2430,7 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
       need_write = true;
     }
     if (need_write) {
+      lk.overwritten = true;
       r = write_lock(hctx, op.key, lk);
       if (r < 0) return r;
     }
@@ -2650,10 +2688,13 @@ int gc_key(cls_method_context_t hctx, const std::string& key, uint64_t safe_poin
   }
 
   for (const auto& [cts, w] : to_remove) {
-    int dr = cls_cxx_map_remove_key(hctx, write_omap_key(key, cts));
+    const uint32_t w_flags =
+        w.overlapped_rollback ? 0 : CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE;
+    int dr = cls_cxx_map_remove_key_flags(hctx, write_omap_key(key, cts), w_flags);
     if (dr == 0) reply.removed_writes++;
     if (w.write_type == WRITE_PUT && !w.has_short_value) {
-      int ddr = cls_cxx_map_remove_key(hctx, data_omap_key(key, w.start_ts));
+      int ddr = cls_cxx_map_remove_key_flags(hctx, data_omap_key(key, w.start_ts),
+                                             CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE);
       if (ddr == 0) reply.removed_data++;
     }
   }
@@ -2729,7 +2770,8 @@ int load_trimmed_logs(cls_method_context_t hctx, uint64_t safe_point, bool dry_r
   bool more = true;
   while (more) {
     std::map<std::string, bufferlist> vals;
-    int r = cls_cxx_map_get_vals(hctx, start_after, "R:", 256, &vals, &more);
+    int r = cls_cxx_map_get_vals_flags(hctx, start_after, "R:", 256, &vals, &more,
+                                       CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
     if (r == -ENOENT || r == -ENODATA) break;
     if (r < 0) return r;
     if (vals.empty()) break;
@@ -2808,10 +2850,13 @@ int purge_trimmed_entry(cls_method_context_t hctx, const std::string& key,
     reply.removed_writes++;
     if (w.write_type == WRITE_PUT && !w.has_short_value) reply.removed_data++;
     if (dry_run) continue;
-    r = cls_cxx_map_remove_key(hctx, write_omap_key(key, cts));
+    const uint32_t w_flags =
+        w.overlapped_rollback ? 0 : CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE;
+    r = cls_cxx_map_remove_key_flags(hctx, write_omap_key(key, cts), w_flags);
     if (r < 0 && r != -ENOENT) return r;
     if (w.write_type == WRITE_PUT && !w.has_short_value) {
-      r = cls_cxx_map_remove_key(hctx, data_omap_key(key, w.start_ts));
+      r = cls_cxx_map_remove_key_flags(hctx, data_omap_key(key, w.start_ts),
+                                       CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE);
       if (r < 0 && r != -ENOENT) return r;
     }
   }
@@ -2861,7 +2906,8 @@ int gc_object_impl(cls_method_context_t hctx, const GcObjectOp& op, GcObjectRepl
   bool done = false;
   while (more && !done) {
     std::map<std::string, bufferlist> dvals;
-    r = cls_cxx_map_get_vals(hctx, start_after, "K:", 64, &dvals, &more);
+    r = cls_cxx_map_get_vals_flags(hctx, start_after, "K:", 64, &dvals, &more,
+                                   CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY);
     if (r == -ENOENT || r == -ENODATA) break;
     if (r < 0) return r;
     if (dvals.empty()) break;
@@ -3206,7 +3252,8 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
   uint64_t total_bytes = 0;
   while (more && !stopped) {
     std::map<std::string, bufferlist> lvals;
-    int r = cls_cxx_map_get_vals(hctx, start_after, "L:", 256, &lvals, &more);
+    int r = cls_cxx_map_get_vals_flags(hctx, start_after, "L:", 256, &lvals, &more,
+                                       CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL);
     if (r == -ENOENT || r == -ENODATA) break;
     if (r < 0) return r;
     if (lvals.empty()) break;

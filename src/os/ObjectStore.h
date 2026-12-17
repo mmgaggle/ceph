@@ -723,6 +723,12 @@ public:
     bool allow_eio = false ///< [in] don't assert on eio
     ) = 0;
 
+  enum OmapFlags : uint32_t {
+    OMAP_FLAG_ALL = 0,
+    OMAP_FLAG_EPHEMERAL = 1,
+    OMAP_FLAG_NORMAL_ONLY = 2,
+  };
+
   /// Get key values
   virtual int omap_get_values(
     CollectionHandle &c,         ///< [in] Collection containing oid
@@ -730,6 +736,16 @@ public:
     const std::set<std::string> &keys,     ///< [in] Keys to get
     std::map<std::string, ceph::buffer::list> *out ///< [out] Returned keys and values
     ) = 0;
+
+  virtual int omap_get_values_ex(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    const std::set<std::string> &keys,
+    std::map<std::string, ceph::buffer::list> *out,
+    uint32_t omap_flags
+    ) {
+    return omap_get_values(c, oid, keys, out);
+  }
 
   /// Filters keys into out which are defined on oid
   virtual int omap_check_keys(
@@ -783,6 +799,17 @@ public:
     std::function<omap_iter_ret_t(std::string_view,
                                   std::string_view)> visitor
   ) = 0;
+
+  virtual int omap_iterate_ex(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view,
+                                  std::string_view)> visitor,
+    uint32_t omap_flags
+  ) {
+    return omap_iterate(c, oid, std::move(start_from), std::move(visitor));
+  }
 
   virtual int flush_journal() { return -EOPNOTSUPP; }
 

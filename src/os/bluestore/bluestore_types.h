@@ -1323,6 +1323,7 @@ struct bluestore_onode_t {
     FLAG_PGMETA_OMAP = 2,  ///< omap data is in meta omap prefix
     FLAG_PERPOOL_OMAP = 4, ///< omap data is in per-pool prefix; per-pool keys
     FLAG_PERPG_OMAP = 8,   ///< omap data is in per-pg prefix; per-pg keys
+    FLAG_EPHEMERAL_OMAP = 16, ///< object may have ephemeral/lock omap data in PREFIX_EPHEMERAL_OMAP
   };
 
   std::string get_flags_string() const {
@@ -1338,6 +1339,9 @@ struct bluestore_onode_t {
     }
     if (flags & FLAG_PERPG_OMAP) {
       s += "+per_pg_omap";
+    }
+    if (flags & FLAG_EPHEMERAL_OMAP) {
+      s += "+ephemeral_omap";
     }
     return s;
   }
@@ -1376,6 +1380,12 @@ struct bluestore_onode_t {
   bool is_perpg_omap() const {
     return has_flag(FLAG_PERPG_OMAP);
   }
+  bool has_ephemeral_omap() const {
+    return has_flag(FLAG_EPHEMERAL_OMAP);
+  }
+  void set_ephemeral_omap_flag() {
+    set_flag(FLAG_EPHEMERAL_OMAP);
+  }
 
   void set_omap_flags(bool legacy) {
     set_flag(FLAG_OMAP | (legacy ? 0 : (FLAG_PERPOOL_OMAP | FLAG_PERPG_OMAP)));
@@ -1388,7 +1398,8 @@ struct bluestore_onode_t {
     clear_flag(FLAG_OMAP |
 	       FLAG_PGMETA_OMAP |
 	       FLAG_PERPOOL_OMAP |
-	       FLAG_PERPG_OMAP);
+	       FLAG_PERPG_OMAP |
+	       FLAG_EPHEMERAL_OMAP);
   }
 
   template<typename T, typename P>

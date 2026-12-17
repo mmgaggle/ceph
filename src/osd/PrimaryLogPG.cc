@@ -8273,7 +8273,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	uint32_t num = 0;
 	bool truncated = false;
 	if (oi.is_omap()) {
-          const auto result = get_pgbackend()->omap_iterate(
+          uint32_t omap_flags = ObjectStore::OMAP_FLAG_ALL;
+          if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+            omap_flags = ObjectStore::OMAP_FLAG_EPHEMERAL;
+          } else if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) {
+            omap_flags = ObjectStore::OMAP_FLAG_NORMAL_ONLY;
+          }
+          const auto result = get_pgbackend()->omap_iterate_ex(
             ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
             ObjectStore::omap_iter_seek_t{
               .seek_position = start_after,
@@ -8288,7 +8294,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	      encode(key, bl);
 	      ++num;
               return ObjectStore::omap_iter_ret_t::NEXT;
-            });
+            },
+            omap_flags);
           if (result < 0) {
 	    ceph_abort();
 	  } else if (const auto more = static_cast<bool>(result); more) {
@@ -8328,8 +8335,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	bool truncated = false;
 	bufferlist bl;
 	if (oi.is_omap()) {
+	  uint32_t omap_flags = ObjectStore::OMAP_FLAG_ALL;
+	  if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+	    omap_flags = ObjectStore::OMAP_FLAG_EPHEMERAL;
+	  } else if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) {
+	    omap_flags = ObjectStore::OMAP_FLAG_NORMAL_ONLY;
+	  }
 	  using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
-	  const auto result = get_pgbackend()->omap_iterate(
+	  const auto result = get_pgbackend()->omap_iterate_ex(
 	    ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
 	    // try to seek as many keys-at-once as possible for the sake of performance.
 	    // note complexity should be logarithmic, so seek(n/2) + seek(n/2) is worse
@@ -8353,7 +8366,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	      encode(value, bl);
 	      ++num;
 	      return ObjectStore::omap_iter_ret_t::NEXT;
-	    });
+	    },
+	    omap_flags);
 	  if (result < 0) {
 	    goto fail;
 	  }
@@ -8397,8 +8411,15 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	tracepoint(osd, do_osd_op_pre_omapgetvalsbykeys, soid.oid.name.c_str(), soid.snap.val, list_entries(keys_to_get).c_str());
 	map<string, bufferlist> out;
 	if (oi.is_omap()) {
-	  get_pgbackend()->omap_get_values(ch,
-	    ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard), keys_to_get, &out);
+	  uint32_t omap_flags = ObjectStore::OMAP_FLAG_ALL;
+	  if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+	    omap_flags = ObjectStore::OMAP_FLAG_EPHEMERAL;
+	  } else if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY) {
+	    omap_flags = ObjectStore::OMAP_FLAG_NORMAL_ONLY;
+	  }
+	  get_pgbackend()->omap_get_values_ex(ch,
+	    ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
+	    keys_to_get, &out, omap_flags);
 	} // else return empty omap entries
 	encode(out, osd_op.outdata);
 	ctx->delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
@@ -8514,7 +8535,11 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    dout(20) << "\t" << i->first << dendl;
 	  }
 	}
-	t->omap_setkeys(soid, to_set_bl);
+	uint32_t omap_hint = ObjectStore::Transaction::OMAP_HINT_NONE;
+	if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+	  omap_hint |= ObjectStore::Transaction::OMAP_HINT_EPHEMERAL;
+	}
+	t->omap_setkeys(soid, to_set_bl, omap_hint);
 	ctx->clean_regions.mark_omap_dirty();
 	ctx->delta_stats.num_wr++;
         ctx->delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
@@ -8592,7 +8617,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  goto fail;
 	}
 	tracepoint(osd, do_osd_op_pre_omaprmkeys, soid.oid.name.c_str(), soid.snap.val);
-	t->omap_rmkeys(soid, to_rm_bl);
+	uint32_t omap_hint = ObjectStore::Transaction::OMAP_HINT_NONE;
+	if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL) {
+	  omap_hint |= ObjectStore::Transaction::OMAP_HINT_EPHEMERAL;
+	}
+	if (osd_op.op.flags & CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE) {
+	  omap_hint |= ObjectStore::Transaction::OMAP_HINT_SINGLE_DELETE;
+	}
+	t->omap_rmkeys(soid, to_rm_bl, omap_hint);
 	ctx->clean_regions.mark_omap_dirty();
 	ctx->delta_stats.num_wr++;
       }

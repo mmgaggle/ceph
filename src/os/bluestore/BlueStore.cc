@@ -146,6 +146,7 @@ const std::string PREFIX_OMAP = "M";        // u64 + keyname -> value
 const std::string PREFIX_PGMETA_OMAP = "P"; // u64 + keyname -> value(for meta coll)
 const std::string PREFIX_PERPOOL_OMAP = "m"; // s64 + u64 + keyname -> value
 const std::string PREFIX_PERPG_OMAP = "p";   // u64(pool) + u32(hash) + u64(id) + keyname -> value
+const std::string PREFIX_EPHEMERAL_OMAP = "E"; // u64(pool) + u32(hash) + u64(id) + keyname -> value (ephemeral/lock CF)
 const std::string PREFIX_DEFERRED = "L";    // id -> deferred_transaction_t
 const std::string PREFIX_ALLOC = "B";       // u64 offset -> u64 length (freelist)
 const std::string PREFIX_ALLOC_BITMAP = "b";// (see BitmapFreelistManager)
@@ -8075,6 +8076,35 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
         }
       }
     }
+    it = db->get_iterator(PREFIX_EPHEMERAL_OMAP, KeyValueDB::ITERATOR_NOCACHE);
+    if (it) {
+      uint64_t last_omap_head = 0;
+      for (it->lower_bound(string()); it->valid(); it->next()) {
+        uint64_t pool;
+        uint32_t hash;
+        uint64_t omap_head;
+        string k = it->key();
+        const char* c = k.c_str();
+        c = _key_decode_u64(c, &pool);
+        c = _key_decode_u32(c, &hash);
+        c = _key_decode_u64(c, &omap_head);
+        auto p = pool > 0 ? pool : META_POOL_ID;
+        pool_fsck_stats_t& ppfs = per_pool_fsck_stats[p];
+        ppfs.omaps++;
+        ppfs.omap_key_size += it->key().size();
+        ppfs.omap_val_size += it->value().length();
+        if (used_omap_head.count(omap_head) == 0 &&
+            omap_head != last_omap_head) {
+          fsck_derr(errors, MAX_FSCK_ERROR_LINES)
+            << "fsck error: found stray (ephemeral) omap data on omap_head "
+            << " key " << pretty_binary_string(it->key())
+            << omap_head << " " << last_omap_head << " "
+            << used_omap_head.count(omap_head) << fsck_dendl;
+          ++errors;
+          last_omap_head = omap_head;
+        }
+      }
+    }
     dout(1) << __func__ << " checking deferred events" << dendl;
     it = db->get_iterator(PREFIX_DEFERRED, KeyValueDB::ITERATOR_NOCACHE);
     if (it) {
@@ -10529,6 +10559,27 @@ int BlueStore::_onode_omap_get(
       }
       it->next();
     }
+    if (o->onode.has_ephemeral_omap()) {
+      string ep_head, ep_tail;
+      o->get_ephemeral_omap_header(&ep_head);
+      o->get_ephemeral_omap_tail(&ep_tail);
+      const size_t ep_off = o->calc_userkey_offset_in_ephemeral_omap_key();
+      KeyValueDB::Iterator ep_it = db->get_iterator(
+          PREFIX_EPHEMERAL_OMAP, 0, KeyValueDB::IteratorBounds{ep_head, ep_tail});
+      if (ep_it) {
+        ep_it->lower_bound(ep_head);
+        while (ep_it->valid()) {
+          const string& k = ep_it->key();
+          if (k >= ep_tail) {
+            break;
+          }
+          if (k.size() >= ep_off && k != ep_head) {
+            (*out)[k.substr(ep_off)] = ep_it->value();
+          }
+          ep_it->next();
+        }
+      }
+    }
   }
 out:
   return r;
@@ -10579,8 +10630,20 @@ int BlueStore::omap_get_values(
   map<string, bufferlist> *out ///< [out] Returned keys and values
   )
 {
+  return omap_get_values_ex(c_, oid, keys, out, OMAP_FLAG_ALL);
+}
+
+int BlueStore::omap_get_values_ex(
+  CollectionHandle &c_,
+  const ghobject_t &oid,
+  const set<string> &keys,
+  map<string, bufferlist> *out,
+  uint32_t omap_flags
+  )
+{
   Collection *c = static_cast<Collection *>(c_.get());
-  dout(15) << __func__ << " " << c->get_cid() << " oid " << oid << dendl;
+  dout(15) << __func__ << " " << c->get_cid() << " oid " << oid
+           << " flags=" << omap_flags << dendl;
   if (!c->exists)
     return -ENOENT;
   std::shared_lock l(c->lock);
@@ -10595,11 +10658,36 @@ int BlueStore::omap_get_values(
   if (!o->onode.has_omap()) {
     goto out;
   }
+  if (omap_flags == OMAP_FLAG_EPHEMERAL) {
+    if (!o->onode.has_ephemeral_omap()) {
+      goto out;
+    }
+    o->flush();
+    o->get_ephemeral_omap_key(string(), &final_key);
+    size_t base_key_len = final_key.size();
+    for (const auto& k : keys) {
+      final_key.resize(base_key_len);
+      final_key += k;
+      bufferlist val;
+      if (db->get(PREFIX_EPHEMERAL_OMAP, final_key, &val) >= 0) {
+        out->insert(make_pair(k, std::move(val)));
+      }
+    }
+    goto out;
+  }
   o->flush();
   {
     const string& prefix = o->get_omap_prefix();
     o->get_omap_key(string(), &final_key);
     size_t base_key_len = final_key.size();
+    string ep_key;
+    size_t ep_base_len = 0;
+    const bool check_ephemeral =
+        (omap_flags == OMAP_FLAG_ALL) && o->onode.has_ephemeral_omap();
+    if (check_ephemeral) {
+      o->get_ephemeral_omap_key(string(), &ep_key);
+      ep_base_len = ep_key.size();
+    }
     for (set<string>::const_iterator p = keys.begin(); p != keys.end(); ++p) {
       final_key.resize(base_key_len); // keep prefix
       final_key += *p;
@@ -10608,6 +10696,12 @@ int BlueStore::omap_get_values(
 	dout(30) << __func__ << "  got " << pretty_binary_string(final_key)
 		 << " -> " << *p << dendl;
 	out->insert(make_pair(*p, val));
+      } else if (check_ephemeral) {
+        ep_key.resize(ep_base_len);
+        ep_key += *p;
+        if (db->get(PREFIX_EPHEMERAL_OMAP, ep_key, &val) >= 0) {
+          out->insert(make_pair(*p, std::move(val)));
+        }
       }
     }
   }
@@ -10651,6 +10745,13 @@ int BlueStore::omap_check_keys(
     const string& prefix = o->get_omap_prefix();
     o->get_omap_key(string(), &final_key);
     size_t base_key_len = final_key.size();
+    string ep_key;
+    size_t ep_base_len = 0;
+    const bool check_ephemeral = o->onode.has_ephemeral_omap();
+    if (check_ephemeral) {
+      o->get_ephemeral_omap_key(string(), &ep_key);
+      ep_base_len = ep_key.size();
+    }
     for (set<string>::const_iterator p = keys.begin(); p != keys.end(); ++p) {
       final_key.resize(base_key_len); // keep prefix
       final_key += *p;
@@ -10659,6 +10760,12 @@ int BlueStore::omap_check_keys(
 	dout(30) << __func__ << "  have " << pretty_binary_string(final_key)
 		 << " -> " << *p << dendl;
 	out->insert(*p);
+      } else if (check_ephemeral) {
+        ep_key.resize(ep_base_len);
+        ep_key += *p;
+        if (db->get(PREFIX_EPHEMERAL_OMAP, ep_key, &val) >= 0) {
+          out->insert(*p);
+        }
       } else {
 	dout(30) << __func__ << "  miss " << pretty_binary_string(final_key)
 		 << " -> " << *p << dendl;
@@ -10679,16 +10786,34 @@ int BlueStore::omap_iterate(
   std::function<omap_iter_ret_t(std::string_view, std::string_view)> f
   )
 {
+  return omap_iterate_ex(c_, oid, std::move(start_from), std::move(f), OMAP_FLAG_ALL);
+}
+
+int BlueStore::omap_iterate_ex(
+  CollectionHandle &c_,
+  const ghobject_t &oid,
+  ObjectStore::omap_iter_seek_t start_from,
+  std::function<omap_iter_ret_t(std::string_view, std::string_view)> f,
+  uint32_t omap_flags
+  )
+{
   Collection *c = static_cast<Collection *>(c_.get());
-  dout(10) << __func__ << " " << c->get_cid() << " " << oid << dendl;
+  dout(10) << __func__ << " " << c->get_cid() << " " << oid
+           << " flags=" << omap_flags << dendl;
   if (!c->exists) {
     return -ENOENT;
   }
 
   KeyValueDB::Iterator it;
+  KeyValueDB::Iterator it_ep;
   std::string tail;
   std::string seek_key;
-  std::string_view::size_type userkey_offset_in_dbkey;
+  std::string_view::size_type userkey_offset_in_dbkey = 0;
+  std::string ep_tail;
+  std::string ep_seek_key;
+  constexpr std::string_view::size_type ep_userkey_offset =
+      Onode::calc_userkey_offset_in_ephemeral_omap_key();
+  bool merge_ephemeral = false;
   {
     std::shared_lock l(c->lock);
 
@@ -10703,28 +10828,57 @@ int BlueStore::omap_iterate(
       return 0; // nothing to do
     }
 
-    // acquire data depedencies for seek & iterate
-    o->get_omap_key(start_from.seek_position, &seek_key);
-    o->get_omap_tail(&tail);
-    userkey_offset_in_dbkey = o->calc_userkey_offset_in_omap_key();
-
-    // acquire the iterator
-    {
+    if (omap_flags == OMAP_FLAG_EPHEMERAL) {
+      if (!o->onode.has_ephemeral_omap()) {
+        return 0;
+      }
+      o->get_ephemeral_omap_key(start_from.seek_position, &seek_key);
+      o->get_ephemeral_omap_tail(&tail);
+      userkey_offset_in_dbkey = ep_userkey_offset;
       auto bounds = KeyValueDB::IteratorBounds();
       std::string lower_bound, upper_bound;
-      o->get_omap_key(string(), &lower_bound);
-      o->get_omap_tail(&upper_bound);
+      o->get_ephemeral_omap_key(string(), &lower_bound);
+      o->get_ephemeral_omap_tail(&upper_bound);
       bounds.lower_bound = std::move(lower_bound);
       bounds.upper_bound = std::move(upper_bound);
-      it = db->get_iterator(o->get_omap_prefix(), 0, std::move(bounds));
+      it = db->get_iterator(PREFIX_EPHEMERAL_OMAP, 0, std::move(bounds));
+    } else {
+      // acquire data dependencies for seek & iterate on normal OMAP
+      o->get_omap_key(start_from.seek_position, &seek_key);
+      o->get_omap_tail(&tail);
+      userkey_offset_in_dbkey = o->calc_userkey_offset_in_omap_key();
+      {
+        auto bounds = KeyValueDB::IteratorBounds();
+        std::string lower_bound, upper_bound;
+        o->get_omap_key(string(), &lower_bound);
+        o->get_omap_tail(&upper_bound);
+        bounds.lower_bound = std::move(lower_bound);
+        bounds.upper_bound = std::move(upper_bound);
+        it = db->get_iterator(o->get_omap_prefix(), 0, std::move(bounds));
+      }
+      if (omap_flags == OMAP_FLAG_ALL && o->onode.has_ephemeral_omap()) {
+        merge_ephemeral = true;
+        o->get_ephemeral_omap_key(start_from.seek_position, &ep_seek_key);
+        o->get_ephemeral_omap_tail(&ep_tail);
+        auto ep_bounds = KeyValueDB::IteratorBounds();
+        std::string ep_lower, ep_upper;
+        o->get_ephemeral_omap_key(string(), &ep_lower);
+        o->get_ephemeral_omap_tail(&ep_upper);
+        ep_bounds.lower_bound = std::move(ep_lower);
+        ep_bounds.upper_bound = std::move(ep_upper);
+        it_ep = db->get_iterator(PREFIX_EPHEMERAL_OMAP, 0, std::move(ep_bounds));
+      }
     }
   }
 
-  // seek the iterator
+  // seek the iterator(s)
   {
     auto start = ceph::mono_clock::now();
     if (start_from.seek_type == omap_iter_seek_t::LOWER_BOUND) {
       it->lower_bound(seek_key);
+      if (merge_ephemeral) {
+        it_ep->lower_bound(ep_seek_key);
+      }
       c->store->log_latency(
         __func__,
         l_bluestore_omap_lower_bound_lat,
@@ -10732,6 +10886,9 @@ int BlueStore::omap_iterate(
         c->store->cct->_conf->bluestore_log_omap_iterator_age);
     } else {
       it->upper_bound(seek_key);
+      if (merge_ephemeral) {
+        it_ep->upper_bound(ep_seek_key);
+      }
       c->store->log_latency(
         __func__,
         l_bluestore_omap_upper_bound_lat,
@@ -10743,21 +10900,72 @@ int BlueStore::omap_iterate(
   // iterate!
   bool more = false;
   ceph::timespan next_lat_acc{0};
-  while (it->valid()) {
-    const auto& db_key = it->raw_key_as_sv().second;
-    if (db_key >= tail) {
-      break;
+  if (!merge_ephemeral) {
+    while (it->valid()) {
+      const auto& db_key = it->raw_key_as_sv().second;
+      if (db_key >= tail) {
+        break;
+      }
+      std::string_view user_key = db_key.substr(userkey_offset_in_dbkey);
+      omap_iter_ret_t ret = f(user_key, it->value_as_sv());
+      if (ret == omap_iter_ret_t::STOP) {
+        more = true;
+        break;
+      } else if (ret == omap_iter_ret_t::NEXT) {
+        ceph::time_guard<ceph::mono_clock> measure_next{next_lat_acc};
+        it->next();
+      } else {
+        ceph_abort();
+      }
     }
-    std::string_view user_key = db_key.substr(userkey_offset_in_dbkey);
-    omap_iter_ret_t ret = f(user_key, it->value_as_sv());
-    if (ret == omap_iter_ret_t::STOP) {
-      more = true;
-      break;
-    } else if (ret == omap_iter_ret_t::NEXT) {
-      ceph::time_guard<ceph::mono_clock> measure_next{next_lat_acc};
-      it->next();
-    } else {
-      ceph_abort();
+  } else {
+    auto norm_valid = [&]() -> bool {
+      return it->valid() && it->raw_key_as_sv().second < tail;
+    };
+    auto ep_valid = [&]() -> bool {
+      return it_ep->valid() && it_ep->raw_key_as_sv().second < ep_tail;
+    };
+    while (true) {
+      const bool nv = norm_valid();
+      const bool ev = ep_valid();
+      if (!nv && !ev) {
+        break;
+      }
+      bool use_ep = false;
+      bool advance_both = false;
+      if (nv && ev) {
+        std::string_view nk = it->raw_key_as_sv().second.substr(userkey_offset_in_dbkey);
+        std::string_view ek = it_ep->raw_key_as_sv().second.substr(ep_userkey_offset);
+        if (ek < nk) {
+          use_ep = true;
+        } else if (ek == nk) {
+          use_ep = true;
+          advance_both = true;
+        }
+      } else if (ev) {
+        use_ep = true;
+      }
+      std::string_view uk = use_ep
+          ? it_ep->raw_key_as_sv().second.substr(ep_userkey_offset)
+          : it->raw_key_as_sv().second.substr(userkey_offset_in_dbkey);
+      std::string_view uv = use_ep ? it_ep->value_as_sv() : it->value_as_sv();
+      omap_iter_ret_t ret = f(uk, uv);
+      if (ret == omap_iter_ret_t::STOP) {
+        more = true;
+        break;
+      } else if (ret == omap_iter_ret_t::NEXT) {
+        ceph::time_guard<ceph::mono_clock> measure_next{next_lat_acc};
+        if (advance_both) {
+          it->next();
+          it_ep->next();
+        } else if (use_ep) {
+          it_ep->next();
+        } else {
+          it->next();
+        }
+      } else {
+        ceph_abort();
+      }
     }
   }
   c->store->log_latency(
@@ -12866,14 +13074,14 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
 	bufferlist aset_bl;
         i.decode_attrset_bl(&aset_bl);
-	r = _omap_setkeys(txc, c, o, aset_bl);
+	r = _omap_setkeys(txc, c, o, aset_bl, op->hint);
       }
       break;
     case Transaction::OP_OMAP_RMKEYS:
       {
 	bufferlist keys_bl;
         i.decode_keyset_bl(&keys_bl);
-	r = _omap_rmkeys(txc, c, o, keys_bl);
+	r = _omap_rmkeys(txc, c, o, keys_bl, op->hint);
       }
       break;
     case Transaction::OP_OMAP_RMKEYRANGE:
@@ -14952,6 +15160,12 @@ void BlueStore::_do_omap_clear(TransContext *txc, OnodeRef& o)
   o->get_omap_tail(&tail);
   txc->t->rm_range_keys(omap_prefix, prefix, tail);
   txc->t->rmkey(omap_prefix, tail);
+  if (o->onode.has_ephemeral_omap()) {
+    string ep_head, ep_tail;
+    o->get_ephemeral_omap_header(&ep_head);
+    o->get_ephemeral_omap_tail(&ep_tail);
+    txc->t->rm_range_keys(PREFIX_EPHEMERAL_OMAP, ep_head, ep_tail);
+  }
   o->onode.clear_omap_flag();
   dout(20) << __func__ << " remove range start: "
            << pretty_binary_string(prefix) << " end: "
@@ -14980,32 +15194,47 @@ int BlueStore::_omap_clear(TransContext *txc,
 int BlueStore::_omap_setkeys(TransContext *txc,
 			     CollectionRef& c,
 			     OnodeRef& o,
-			     bufferlist &bl)
+			     bufferlist &bl,
+			     uint32_t hint)
 {
-  dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  dout(15) << __func__ << " " << c->cid << " " << o->oid
+           << " hint=" << hint << dendl;
   auto start = mono_clock::now();
   int r;
   auto p = bl.cbegin();
   __u32 num;
+  const bool ephemeral = (hint & Transaction::OMAP_HINT_EPHEMERAL) != 0;
+  bool dirty_onode = false;
   if (!o->onode.has_omap()) {
     if (o->oid.is_pgmeta()) {
       o->onode.set_omap_flags_pgmeta();
     } else {
       o->onode.set_omap_flags(per_pool_omap == OMAP_BULK);
     }
-    txc->write_onode(o);
+    dirty_onode = true;
 
     const string& prefix = o->get_omap_prefix();
     string key_tail;
     bufferlist tail;
     o->get_omap_tail(&key_tail);
     txc->t->set(prefix, key_tail, tail);
+  }
+  if (ephemeral && !o->onode.has_ephemeral_omap()) {
+    o->onode.set_ephemeral_omap_flag();
+    dirty_onode = true;
+  }
+  if (dirty_onode) {
+    txc->write_onode(o);
   } else {
     txc->note_modified_object(o);
   }
-  const string& prefix = o->get_omap_prefix();
+  const string& prefix = ephemeral ? PREFIX_EPHEMERAL_OMAP : o->get_omap_prefix();
   string final_key;
-  o->get_omap_key(string(), &final_key);
+  if (ephemeral) {
+    o->get_ephemeral_omap_key(string(), &final_key);
+  } else {
+    o->get_omap_key(string(), &final_key);
+  }
   size_t base_key_len = final_key.size();
   decode(num, p);
   auto num0 = num;
@@ -15070,20 +15299,31 @@ int BlueStore::_omap_setheader(TransContext *txc,
 int BlueStore::_omap_rmkeys(TransContext *txc,
 			    CollectionRef& c,
 			    OnodeRef& o,
-			    bufferlist& bl)
+			    bufferlist& bl,
+			    uint32_t hint)
 {
-  dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  dout(15) << __func__ << " " << c->cid << " " << o->oid
+           << " hint=" << hint << dendl;
   auto start = mono_clock::now();
   int r = 0;
   auto p = bl.cbegin();
   __u32 num;
   string final_key;
+  const bool ephemeral = (hint & Transaction::OMAP_HINT_EPHEMERAL) != 0;
+  const bool single_del = (hint & Transaction::OMAP_HINT_SINGLE_DELETE) != 0;
   if (!o->onode.has_omap()) {
     goto out;
   }
+  if (ephemeral && !o->onode.has_ephemeral_omap()) {
+    goto out;
+  }
   {
-    const string& prefix = o->get_omap_prefix();
-    o->get_omap_key(string(), &final_key);
+    const string& prefix = ephemeral ? PREFIX_EPHEMERAL_OMAP : o->get_omap_prefix();
+    if (ephemeral) {
+      o->get_ephemeral_omap_key(string(), &final_key);
+    } else {
+      o->get_omap_key(string(), &final_key);
+    }
     size_t base_key_len = final_key.size();
     decode(num, p);
     logger->inc(l_bluestore_omap_rmkeys_count, num);
@@ -15093,8 +15333,12 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
       final_key.resize(base_key_len); // keep prefix
       final_key += key;
       dout(20) << __func__ << "  rm " << pretty_binary_string(final_key)
-	       << " <- " << key << dendl;
-      txc->t->rmkey(prefix, final_key);
+	       << " <- " << key << (single_del ? " (single)" : "") << dendl;
+      if (single_del) {
+        txc->t->rm_single_key(prefix, final_key);
+      } else {
+        txc->t->rmkey(prefix, final_key);
+      }
     }
   }
   txc->note_modified_object(o);
@@ -15124,6 +15368,12 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
     o->get_omap_key(last, &key_last);
     logger->inc(l_bluestore_omap_rmkey_ranges_count);
     txc->t->rm_range_keys(prefix, key_first, key_last);
+    if (o->onode.has_ephemeral_omap()) {
+      string ep_first, ep_last;
+      o->get_ephemeral_omap_key(first, &ep_first);
+      o->get_ephemeral_omap_key(last, &ep_last);
+      txc->t->rm_range_keys(PREFIX_EPHEMERAL_OMAP, ep_first, ep_last);
+    }
     dout(20) << __func__ << " remove range start: "
              << pretty_binary_string(key_first) << " end: "
              << pretty_binary_string(key_last) << dendl;
@@ -15212,7 +15462,8 @@ int BlueStore::_clone(TransContext *txc,
     }
     // check if prefix for omap key is exactly the same size for both objects
     // otherwise rewrite_omap_key will corrupt data
-    ceph_assert(oldo->onode.flags == newo->onode.flags);
+    ceph_assert((oldo->onode.flags & ~bluestore_onode_t::FLAG_EPHEMERAL_OMAP) ==
+                (newo->onode.flags & ~bluestore_onode_t::FLAG_EPHEMERAL_OMAP));
     const string& prefix = newo->get_omap_prefix();
     string head, tail;
     oldo->get_omap_header(&head);
@@ -15236,6 +15487,25 @@ int BlueStore::_clone(TransContext *txc,
     bufferlist new_tail_value;
     newo->get_omap_tail(&new_tail);
     txc->t->set(prefix, new_tail, new_tail_value);
+
+    if (oldo->onode.has_ephemeral_omap()) {
+      newo->onode.set_ephemeral_omap_flag();
+      string ep_head, ep_tail;
+      oldo->get_ephemeral_omap_header(&ep_head);
+      oldo->get_ephemeral_omap_tail(&ep_tail);
+      KeyValueDB::Iterator ep_it = db->get_iterator(
+          PREFIX_EPHEMERAL_OMAP, 0, KeyValueDB::IteratorBounds{ep_head, ep_tail});
+      ep_it->lower_bound(ep_head);
+      while (ep_it->valid()) {
+        if (ep_it->key() >= ep_tail) {
+          break;
+        }
+        string key;
+        newo->rewrite_ephemeral_omap_key(ep_it->key(), &key);
+        txc->t->set(PREFIX_EPHEMERAL_OMAP, key, ep_it->value());
+        ep_it->next();
+      }
+    }
   }
 
   txc->write_onode(newo);
@@ -16049,6 +16319,9 @@ void BlueStore::generate_db_histogram(Formatter *f)
 	num_omap++;
     } else if (key.first == PREFIX_PERPG_OMAP) {
 	hist.update_hist_entry(hist.key_hist, PREFIX_PERPG_OMAP, key_size, value_size);
+	num_omap++;
+    } else if (key.first == PREFIX_EPHEMERAL_OMAP) {
+	hist.update_hist_entry(hist.key_hist, PREFIX_EPHEMERAL_OMAP, key_size, value_size);
 	num_omap++;
     } else if (key.first == PREFIX_PGMETA_OMAP) {
 	hist.update_hist_entry(hist.key_hist, PREFIX_PGMETA_OMAP, key_size, value_size);

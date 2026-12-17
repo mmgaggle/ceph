@@ -343,7 +343,20 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx,
                          std::map<std::string, ceph::bufferlist> *vals,
                          bool* const more)
 {
+  return cls_cxx_map_get_vals_flags(hctx, start_obj, filter_prefix, max_to_get,
+                                    vals, more, 0);
+}
+
+int cls_cxx_map_get_vals_flags(cls_method_context_t hctx,
+                               const string &start_obj,
+                               const string &filter_prefix,
+                               uint64_t max_to_get,
+                               std::map<string, ceph::bufferlist> *vals,
+                               bool *more,
+                               uint32_t op_flags)
+{
   OSDOp op{CEPH_OSD_OP_OMAPGETVALS};
+  op.op.flags = op_flags;
   encode(start_obj, op.indata);
   encode(max_to_get, op.indata);
   encode(filter_prefix, op.indata);
@@ -392,7 +405,16 @@ int cls_cxx_map_get_val(cls_method_context_t hctx,
                         const string &key,
                         bufferlist *outbl)
 {
+  return cls_cxx_map_get_val_flags(hctx, key, outbl, 0);
+}
+
+int cls_cxx_map_get_val_flags(cls_method_context_t hctx,
+                              const string &key,
+                              bufferlist *outbl,
+                              uint32_t op_flags)
+{
   OSDOp op{CEPH_OSD_OP_OMAPGETVALSBYKEYS};
+  op.op.flags = op_flags;
   {
     std::set<std::string> k{key};
     encode(k, op.indata);
@@ -419,7 +441,16 @@ int cls_cxx_map_set_val(cls_method_context_t hctx,
                         const string &key,
                         bufferlist *inbl)
 {
+  return cls_cxx_map_set_val_flags(hctx, key, inbl, 0);
+}
+
+int cls_cxx_map_set_val_flags(cls_method_context_t hctx,
+                              const string &key,
+                              bufferlist *inbl,
+                              uint32_t op_flags)
+{
   OSDOp op{CEPH_OSD_OP_OMAPSETVALS};
+  op.op.flags = op_flags;
   {
     std::map<std::string, ceph::bufferlist> m;
     m[key] = *inbl;
@@ -461,7 +492,14 @@ int cls_cxx_map_remove_range(cls_method_context_t hctx,
 
 int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key)
 {
+  return cls_cxx_map_remove_key_flags(hctx, key, 0);
+}
+
+int cls_cxx_map_remove_key_flags(cls_method_context_t hctx, const string &key,
+                                 uint32_t op_flags)
+{
   OSDOp op{CEPH_OSD_OP_OMAPRMKEYS};
+  op.op.flags = op_flags;
   std::set<std::string> to_rm;
   to_rm.insert(key);
   encode(to_rm, op.indata);
@@ -539,6 +577,12 @@ ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
 const ConfigProxy& cls_get_config(cls_method_context_t hctx)
 {
   return crimson::common::local_conf();
+}
+
+int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *val)
+{
+  *val = crimson::common::local_conf().get_val<uint64_t>(key);
+  return 0;
 }
 
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)

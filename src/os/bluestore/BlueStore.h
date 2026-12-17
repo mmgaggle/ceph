@@ -94,6 +94,7 @@ extern const std::string PREFIX_OMAP;
 extern const std::string PREFIX_PGMETA_OMAP;
 extern const std::string PREFIX_PERPOOL_OMAP;
 extern const std::string PREFIX_PERPG_OMAP;
+extern const std::string PREFIX_EPHEMERAL_OMAP;
 extern const std::string PREFIX_DEFERRED;
 extern const std::string PREFIX_ALLOC;
 extern const std::string PREFIX_ALLOC_BITMAP;
@@ -2068,6 +2069,14 @@ public:
     std::map<std::string, ceph::buffer::list> *out ///< [out] Returned keys and values
     ) override;
 
+  int omap_get_values_ex(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    const std::set<std::string> &keys,
+    std::map<std::string, ceph::buffer::list> *out,
+    uint32_t omap_flags
+    ) override;
+
   /// Filters keys into out which are defined on oid
   int omap_check_keys(
     CollectionHandle &c,                ///< [in] Collection containing oid
@@ -2081,6 +2090,14 @@ public:
     const ghobject_t &oid, ///< [in] object
     omap_iter_seek_t start_from, ///< [in] where the iterator should point to at the beginning
     std::function<omap_iter_ret_t(std::string_view, std::string_view)> f
+  ) override;
+
+  int omap_iterate_ex(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view, std::string_view)> f,
+    uint32_t omap_flags
   ) override;
 
   void set_fsid(uuid_d u) override {
@@ -2502,7 +2519,8 @@ private:
   int _omap_setkeys(TransContext *txc,
 		    CollectionRef& c,
 		    OnodeRef& o,
-		    ceph::buffer::list& bl);
+		    ceph::buffer::list& bl,
+		    uint32_t hint = Transaction::OMAP_HINT_NONE);
   int _omap_setheader(TransContext *txc,
 		      CollectionRef& c,
 		      OnodeRef& o,
@@ -2510,7 +2528,8 @@ private:
   int _omap_rmkeys(TransContext *txc,
 		   CollectionRef& c,
 		   OnodeRef& o,
-		   ceph::buffer::list& bl);
+		   ceph::buffer::list& bl,
+		   uint32_t hint = Transaction::OMAP_HINT_NONE);
   int _omap_rmkey_range(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,

@@ -1319,6 +1319,41 @@ void bluestore::Onode::calc_omap_tail(
   out->push_back('~');
 }
 
+void bluestore::Onode::get_ephemeral_omap_header(std::string* out) const
+{
+  _key_encode_u64(c->pool(), out);
+  _key_encode_u32(oid.hobj.get_bitwise_key_u32(), out);
+  _key_encode_u64(onode.nid, out);
+  out->push_back('-');
+}
+
+void bluestore::Onode::get_ephemeral_omap_key(const std::string& key,
+                                              std::string* out) const
+{
+  _key_encode_u64(c->pool(), out);
+  _key_encode_u32(oid.hobj.get_bitwise_key_u32(), out);
+  _key_encode_u64(onode.nid, out);
+  out->push_back('.');
+  out->append(key);
+}
+
+void bluestore::Onode::get_ephemeral_omap_tail(std::string* out) const
+{
+  _key_encode_u64(c->pool(), out);
+  _key_encode_u32(oid.hobj.get_bitwise_key_u32(), out);
+  _key_encode_u64(onode.nid, out);
+  out->push_back('~');
+}
+
+void bluestore::Onode::rewrite_ephemeral_omap_key(const std::string& old,
+                                                  std::string* out) const
+{
+  _key_encode_u64(c->pool(), out);
+  _key_encode_u32(oid.hobj.get_bitwise_key_u32(), out);
+  _key_encode_u64(onode.nid, out);
+  out->append(old.c_str() + out->length(), old.size() - out->length());
+}
+
 void bluestore::Onode::get()
 {
   ++nref;

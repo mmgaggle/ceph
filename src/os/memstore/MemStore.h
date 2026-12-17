@@ -38,6 +38,7 @@ public:
     std::map<std::string,ceph::buffer::ptr,std::less<>> xattr;
     ceph::buffer::list omap_header;
     std::map<std::string,ceph::buffer::list> omap;
+    std::map<std::string,ceph::buffer::list> ephemeral_omap;
 
     using Ref = ceph::ref_t<Object>;
 
@@ -56,12 +57,14 @@ public:
       encode(xattr, bl);
       encode(omap_header, bl);
       encode(omap, bl);
+      encode(ephemeral_omap, bl);
     }
     void decode_base(ceph::buffer::list::const_iterator& p) {
       using ceph::decode;
       decode(xattr, p);
       decode(omap_header, p);
       decode(omap, p);
+      decode(ephemeral_omap, p);
     }
 
     void dump(ceph::Formatter *f) const {
@@ -218,8 +221,10 @@ private:
 		   const ghobject_t& newoid,
 		   uint64_t srcoff, uint64_t len, uint64_t dstoff);
   int _omap_clear(const coll_t& cid, const ghobject_t &oid);
-  int _omap_setkeys(const coll_t& cid, const ghobject_t &oid, ceph::buffer::list& aset_bl);
-  int _omap_rmkeys(const coll_t& cid, const ghobject_t &oid, ceph::buffer::list& keys_bl);
+  int _omap_setkeys(const coll_t& cid, const ghobject_t &oid, ceph::buffer::list& aset_bl,
+                    uint32_t hint = Transaction::OMAP_HINT_NONE);
+  int _omap_rmkeys(const coll_t& cid, const ghobject_t &oid, ceph::buffer::list& keys_bl,
+                   uint32_t hint = Transaction::OMAP_HINT_NONE);
   int _omap_rmkeyrange(const coll_t& cid, const ghobject_t &oid,
 		       const std::string& first, const std::string& last);
   int _omap_setheader(const coll_t& cid, const ghobject_t &oid, const ceph::buffer::list &bl);
@@ -352,12 +357,20 @@ public:
     ) override;
 
   using ObjectStore::omap_get_values;
+  using ObjectStore::omap_get_values_ex;
   /// Get key values
   int omap_get_values(
     CollectionHandle& c,                    ///< [in] Collection containing oid
     const ghobject_t &oid,       ///< [in] Object containing omap
     const std::set<std::string> &keys,     ///< [in] Keys to get
     std::map<std::string, ceph::buffer::list> *out ///< [out] Returned keys and values
+    ) override;
+  int omap_get_values_ex(
+    CollectionHandle& c,
+    const ghobject_t &oid,
+    const std::set<std::string> &keys,
+    std::map<std::string, ceph::buffer::list> *out,
+    uint32_t flags
     ) override;
 
   using ObjectStore::omap_check_keys;
@@ -374,6 +387,13 @@ public:
     const ghobject_t &oid, ///< [in] object
     omap_iter_seek_t start_from, ///< [in] where the iterator should point to at the beginning
     std::function<omap_iter_ret_t(std::string_view, std::string_view)> f
+  ) override;
+  int omap_iterate_ex(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view, std::string_view)> f,
+    uint32_t flags
   ) override;
 
   void set_fsid(uuid_d u) override;

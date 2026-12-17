@@ -495,13 +495,15 @@ void generate_transaction(
       if (op.omap_header)
 	t->omap_setheader(coll, goid, *(op.omap_header));
 
-      for (auto &&up: op.omap_updates) {
+      for (size_t idx = 0; idx < op.omap_updates.size(); ++idx) {
+	auto &&up = op.omap_updates[idx];
+	const uint32_t hint = op.get_omap_update_hint(idx);
 	switch (up.first) {
 	case OmapUpdateType::Remove:
-	  t->omap_rmkeys(coll, goid, up.second);
+	  t->omap_rmkeys(coll, goid, up.second, hint);
 	  break;
 	case OmapUpdateType::Insert:
-	  t->omap_setkeys(coll, goid, up.second);
+	  t->omap_setkeys(coll, goid, up.second, hint);
 	  break;
 	case OmapUpdateType::RemoveRange:
 	  t->omap_rmkeyrange(coll, goid, up.second);
@@ -1893,6 +1895,7 @@ void ReplicatedBackend::submit_push_data(
   bufferlist omap_header,
   const map<string, bufferlist, less<>> &attrs,
   const map<string, bufferlist> &omap_entries,
+  const map<string, bufferlist> &ephemeral_omap_entries,
   ObjectStore::Transaction *t)
 {
   hobject_t target_oid;
@@ -2007,6 +2010,9 @@ void ReplicatedBackend::submit_push_data(
 
   if (!omap_entries.empty())
     t->omap_setkeys(coll, ghobject_t(target_oid), omap_entries);
+  if (!ephemeral_omap_entries.empty())
+    t->omap_setkeys(coll, ghobject_t(target_oid), ephemeral_omap_entries,
+                    ObjectStore::Transaction::OMAP_HINT_EPHEMERAL);
   if (!attrs.empty())
     t->setattrs(coll, ghobject_t(target_oid), attrs);
 
@@ -2167,11 +2173,14 @@ bool ReplicatedBackend::handle_pull_response(
                   pop.omap_header,
                   pop.attrset,
                   pop.omap_entries,
+                  pop.ephemeral_omap_entries,
                   t);
 
-  pull_info.stat.num_keys_recovered += pop.omap_entries.size();
+  const size_t total_omap_keys =
+    pop.omap_entries.size() + pop.ephemeral_omap_entries.size();
+  pull_info.stat.num_keys_recovered += total_omap_keys;
   pull_info.stat.num_bytes_recovered += data.length();
-  get_parent()->get_logger()->inc(l_osd_rbytes, pop.omap_entries.size() + data.length());
+  get_parent()->get_logger()->inc(l_osd_rbytes, total_omap_keys + data.length());
 
   // cross-zone read: record received bytes and round-trip latency
   if (pull_info.cross_zone_pull_dispatch_time != utime_t() && data.length() > 0) {
@@ -2236,6 +2245,7 @@ void ReplicatedBackend::handle_push(
 		   pop.omap_header,
 		   pop.attrset,
 		   pop.omap_entries,
+		   pop.ephemeral_omap_entries,
 		   t);
 
   if (complete) {
@@ -2404,7 +2414,7 @@ int ReplicatedBackend::build_push_op(const ObjectRecoveryInfo &recovery_info,
   uint64_t available = cct->_conf->osd_recovery_max_chunk;
   if (!progress.omap_complete) {
     using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
-    auto result = store->omap_iterate(
+    auto result = store->omap_iterate_ex(
       ch,
       ghobject_t{recovery_info.soid},
       // try to seek as many keys-at-once as possible for the sake of performance.
@@ -2431,10 +2441,31 @@ int ReplicatedBackend::build_push_op(const ObjectRecoveryInfo &recovery_info,
         omap_entries.insert(make_pair(key, to_bufferlist(value)));
 	available -= std::min<uint64_t>(available, num_new_bytes);
         return ObjectStore::omap_iter_ret_t::NEXT;
-      });
+      },
+      ObjectStore::OMAP_FLAG_NORMAL_ONLY);
     if (result < 0) {
       return -EIO;
     } else if (const auto more = static_cast<bool>(result); !more) {
+      // Normal OMAP complete: also include any ephemeral/lock OMAP keys so
+      // replicas restore them directly into the ephemeral CF.
+      auto ep_result = store->omap_iterate_ex(
+        ch,
+        ghobject_t{recovery_info.soid},
+        ObjectStore::omap_iter_seek_t{
+          .seek_position = {},
+          .seek_type = omap_iter_seek_t::LOWER_BOUND
+        },
+        [&available, &ep_entries=out_op->ephemeral_omap_entries]
+        (std::string_view key, std::string_view value) mutable {
+          const auto num_new_bytes = key.size() + value.size();
+          ep_entries.insert(make_pair(key, to_bufferlist(value)));
+          available -= std::min<uint64_t>(available, num_new_bytes);
+          return ObjectStore::omap_iter_ret_t::NEXT;
+        },
+        ObjectStore::OMAP_FLAG_EPHEMERAL);
+      if (ep_result < 0) {
+        return -EIO;
+      }
       new_progress.omap_complete = true;
     }
   }
@@ -2512,9 +2543,11 @@ int ReplicatedBackend::build_push_op(const ObjectRecoveryInfo &recovery_info,
   }
 
   if (stat) {
-    stat->num_keys_recovered += out_op->omap_entries.size();
+    const size_t total_omap_keys =
+      out_op->omap_entries.size() + out_op->ephemeral_omap_entries.size();
+    stat->num_keys_recovered += total_omap_keys;
     stat->num_bytes_recovered += out_op->data.length();
-    get_parent()->get_logger()->inc(l_osd_rbytes, out_op->omap_entries.size() + out_op->data.length());
+    get_parent()->get_logger()->inc(l_osd_rbytes, total_omap_keys + out_op->data.length());
   }
 
   get_parent()->get_logger()->inc(l_osd_push);

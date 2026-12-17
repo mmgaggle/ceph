@@ -403,6 +403,15 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
 			 const string &filter_prefix, uint64_t max_to_get,
 			 map<string, bufferlist> *vals, bool *more)
 {
+  return cls_cxx_map_get_vals_flags(hctx, start_obj, filter_prefix, max_to_get,
+                                    vals, more, 0);
+}
+
+int cls_cxx_map_get_vals_flags(cls_method_context_t hctx, const string &start_obj,
+			       const string &filter_prefix, uint64_t max_to_get,
+			       map<string, bufferlist> *vals, bool *more,
+			       uint32_t op_flags)
+{
   PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
@@ -413,6 +422,7 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
   encode(filter_prefix, op.indata);
 
   op.op.op = CEPH_OSD_OP_OMAPGETVALS;
+  op.op.flags = op_flags;
   
   ret = (*pctx)->pg->do_osd_ops(*pctx, ops);
   if (ret < 0)
@@ -447,6 +457,12 @@ int cls_cxx_map_read_header(cls_method_context_t hctx, bufferlist *outbl)
 int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
 			bufferlist *outbl)
 {
+  return cls_cxx_map_get_val_flags(hctx, key, outbl, 0);
+}
+
+int cls_cxx_map_get_val_flags(cls_method_context_t hctx, const string &key,
+			      bufferlist *outbl, uint32_t op_flags)
+{
   PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
@@ -457,6 +473,7 @@ int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
   encode(k, op.indata);
 
   op.op.op = CEPH_OSD_OP_OMAPGETVALSBYKEYS;
+  op.op.flags = op_flags;
   ret = (*pctx)->pg->do_osd_ops(*pctx, ops);
   if (ret < 0)
     return ret;
@@ -505,6 +522,12 @@ int cls_cxx_map_get_vals_by_keys(cls_method_context_t hctx,
 int cls_cxx_map_set_val(cls_method_context_t hctx, const string &key,
 			bufferlist *inbl)
 {
+  return cls_cxx_map_set_val_flags(hctx, key, inbl, 0);
+}
+
+int cls_cxx_map_set_val_flags(cls_method_context_t hctx, const string &key,
+			      bufferlist *inbl, uint32_t op_flags)
+{
   PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
@@ -514,6 +537,7 @@ int cls_cxx_map_set_val(cls_method_context_t hctx, const string &key,
   encode(m, update_bl);
 
   op.op.op = CEPH_OSD_OP_OMAPSETVALS;
+  op.op.flags = op_flags;
 
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
@@ -574,6 +598,12 @@ int cls_cxx_map_remove_range(cls_method_context_t hctx,
 
 int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key)
 {
+  return cls_cxx_map_remove_key_flags(hctx, key, 0);
+}
+
+int cls_cxx_map_remove_key_flags(cls_method_context_t hctx, const string &key,
+				 uint32_t op_flags)
+{
   PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
   vector<OSDOp> ops(1);
   OSDOp& op = ops[0];
@@ -584,6 +614,7 @@ int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key)
   encode(to_rm, update_bl);
 
   op.op.op = CEPH_OSD_OP_OMAPRMKEYS;
+  op.op.flags = op_flags;
 
   return (*pctx)->pg->do_osd_ops(*pctx, ops);
 }
@@ -652,6 +683,13 @@ const ConfigProxy& cls_get_config(cls_method_context_t hctx)
 {
   PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
   return ctx->pg->get_cct()->_conf;
+}
+
+int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *val)
+{
+  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  *val = ctx->pg->get_cct()->_conf.get_val<uint64_t>(key);
+  return 0;
 }
 
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)

@@ -113,16 +113,29 @@ extern int cls_cxx_map_get_vals(cls_method_context_t hctx,
                                 uint64_t max_to_get,
                                 std::map<std::string, ceph::buffer::list> *vals,
                                 bool *more);
+extern int cls_cxx_map_get_vals_flags(cls_method_context_t hctx,
+                                      const std::string& start_after,
+                                      const std::string& filter_prefix,
+                                      uint64_t max_to_get,
+                                      std::map<std::string, ceph::buffer::list> *vals,
+                                      bool *more,
+                                      uint32_t op_flags);
 extern int cls_cxx_map_get_val(cls_method_context_t hctx, const std::string &key,
                                bufferlist *outbl);
+extern int cls_cxx_map_get_val_flags(cls_method_context_t hctx, const std::string &key,
+                                     bufferlist *outbl, uint32_t op_flags);
 extern int cls_cxx_map_get_vals_by_keys(cls_method_context_t hctx,
                                         const std::set<std::string> &keys,
                                         std::map<std::string, bufferlist> *map);
 extern int cls_cxx_map_read_header(cls_method_context_t hctx, ceph::buffer::list *outbl);
+extern int cls_cxx_map_set_val_flags(cls_method_context_t hctx, const std::string &key,
+                                     ceph::buffer::list *inbl, uint32_t op_flags);
 extern int cls_cxx_map_set_vals(cls_method_context_t hctx,
                                 const std::map<std::string, ceph::buffer::list> *map);
 extern int cls_cxx_map_write_header(cls_method_context_t hctx, ceph::buffer::list *inbl);
 extern int cls_cxx_map_remove_key(cls_method_context_t hctx, const std::string &key);
+extern int cls_cxx_map_remove_key_flags(cls_method_context_t hctx, const std::string &key,
+                                        uint32_t op_flags);
 /* remove keys in the range [key_begin, key_end) */
 extern int cls_cxx_map_remove_range(cls_method_context_t hctx,
                                     const std::string& key_begin,
@@ -144,6 +157,7 @@ extern uint64_t cls_get_client_features(cls_method_context_t hctx);
 extern ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx);
 extern ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx);
 extern const ConfigProxy& cls_get_config(cls_method_context_t hctx);
+extern int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *val);
 extern const object_info_t& cls_get_object_info(cls_method_context_t hctx);
 
 /* helpers */

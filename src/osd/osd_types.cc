@@ -160,6 +160,15 @@ const char * ceph_osd_op_flag_name(unsigned flag)
     case CEPH_OSD_OP_FLAG_SCRUB:
       name = "scrub";
       break;
+    case CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL:
+      name = "omap_ephemeral";
+      break;
+    case CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE:
+      name = "omap_single_delete";
+      break;
+    case CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY:
+      name = "omap_normal_only";
+      break;
     default:
       name = "???";
   };
@@ -8311,7 +8320,7 @@ list<PushOp> PushOp::generate_test_instances()
 
 void PushOp::encode(ceph::buffer::list &bl, uint64_t features) const
 {
-  ENCODE_START(1, 1, bl);
+  ENCODE_START(2, 1, bl);
   encode(soid, bl);
   encode(version, bl);
   encode(data, bl);
@@ -8322,12 +8331,13 @@ void PushOp::encode(ceph::buffer::list &bl, uint64_t features) const
   encode(recovery_info, bl, features);
   encode(after_progress, bl);
   encode(before_progress, bl);
+  encode(ephemeral_omap_entries, bl);
   ENCODE_FINISH(bl);
 }
 
 void PushOp::decode(ceph::buffer::list::const_iterator &bl)
 {
-  DECODE_START(1, bl);
+  DECODE_START(2, bl);
   decode(soid, bl);
   decode(version, bl);
   decode(data, bl);
@@ -8338,6 +8348,11 @@ void PushOp::decode(ceph::buffer::list::const_iterator &bl)
   decode(recovery_info, bl);
   decode(after_progress, bl);
   decode(before_progress, bl);
+  if (struct_v >= 2) {
+    decode(ephemeral_omap_entries, bl);
+  } else {
+    ephemeral_omap_entries.clear();
+  }
   DECODE_FINISH(bl);
 }
 
@@ -8349,6 +8364,7 @@ void PushOp::dump(Formatter *f) const
   f->dump_stream("data_included") << data_included;
   f->dump_int("omap_header_len", omap_header.length());
   f->dump_int("omap_entries_len", omap_entries.size());
+  f->dump_int("ephemeral_omap_entries_len", ephemeral_omap_entries.size());
   f->dump_int("attrset_len", attrset.size());
   {
     f->open_object_section("recovery_info");
@@ -8376,6 +8392,7 @@ ostream &PushOp::print(ostream &out) const
     << ", data_size: " << data.length()
     << ", omap_header_size: " << omap_header.length()
     << ", omap_entries_size: " << omap_entries.size()
+    << ", ephemeral_omap_entries_size: " << ephemeral_omap_entries.size()
     << ", attrset_size: " << attrset.size()
     << ", recovery_info: " << recovery_info
     << ", after_progress: " << after_progress
@@ -8392,6 +8409,9 @@ uint64_t PushOp::cost(CephContext *cct) const
 {
   uint64_t cost = data_included.size();
   for (auto i = omap_entries.cbegin(); i != omap_entries.cend(); ++i) {
+    cost += i->second.length();
+  }
+  for (auto i = ephemeral_omap_entries.cbegin(); i != ephemeral_omap_entries.cend(); ++i) {
     cost += i->second.length();
   }
   cost += cct->_conf->osd_push_per_object_cost;

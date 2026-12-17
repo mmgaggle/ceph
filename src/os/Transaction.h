@@ -631,7 +631,7 @@ public:
   uint64_t get_num_bytes() {
     return get_encoded_bytes();
   }
-  bool empty() {
+  bool empty() const {
     return !data.ops;
   }
   /// Number of operations in the transaction
@@ -1192,17 +1192,25 @@ public:
     _op->oid = _get_object_id(oid);
     data.ops = data.ops + 1;
   }
+  enum OmapHint : uint32_t {
+    OMAP_HINT_NONE = 0,
+    OMAP_HINT_EPHEMERAL = 1,
+    OMAP_HINT_SINGLE_DELETE = 2,
+  };
+
   /// Set keys on oid omap.  Replaces duplicate keys.
   void omap_setkeys(
     const coll_t& cid,                           ///< [in] Collection containing oid
     const ghobject_t &oid,                ///< [in] Object to update
-    const std::map<std::string, ceph::buffer::list> &attrset ///< [in] Replacement keys and values
+    const std::map<std::string, ceph::buffer::list> &attrset, ///< [in] Replacement keys and values
+    uint32_t hint = OMAP_HINT_NONE
     ) {
     using ceph::encode;
     Op* _op = _get_next_op();
     _op->op = OP_OMAP_SETKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    _op->hint = hint;
     encode(attrset, data_misaligned_bl);
     data.ops = data.ops + 1;
   }
@@ -1211,12 +1219,14 @@ public:
   void omap_setkeys(
     const coll_t &cid,                           ///< [in] Collection containing oid
     const ghobject_t &oid,                ///< [in] Object to update
-    const ceph::buffer::list &attrset_bl          ///< [in] Replacement keys and values
+    const ceph::buffer::list &attrset_bl,         ///< [in] Replacement keys and values
+    uint32_t hint = OMAP_HINT_NONE
     ) {
     Op* _op = _get_next_op();
     _op->op = OP_OMAP_SETKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    _op->hint = hint;
     data_misaligned_bl.append(attrset_bl);
     data.ops = data.ops + 1;
   }
@@ -1225,13 +1235,15 @@ public:
   void omap_rmkeys(
     const coll_t &cid,             ///< [in] Collection containing oid
     const ghobject_t &oid,  ///< [in] Object from which to remove the omap
-    const std::set<std::string> &keys ///< [in] Keys to clear
+    const std::set<std::string> &keys, ///< [in] Keys to clear
+    uint32_t hint = OMAP_HINT_NONE
     ) {
     using ceph::encode;
     Op* _op = _get_next_op();
     _op->op = OP_OMAP_RMKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    _op->hint = hint;
     encode(keys, data_misaligned_bl);
     data.ops = data.ops + 1;
   }
@@ -1240,12 +1252,14 @@ public:
   void omap_rmkey(
     const coll_t &cid,             ///< [in] Collection containing oid
     const ghobject_t &oid,  ///< [in] Object from which to remove the omap
-    const std::string& key ///< [in] Keys to clear
+    const std::string& key, ///< [in] Keys to clear
+    uint32_t hint = OMAP_HINT_NONE
     ) {
     Op* _op = _get_next_op();
     _op->op = OP_OMAP_RMKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    _op->hint = hint;
     using ceph::encode;
     encode((uint32_t)1, data_misaligned_bl);
     encode(key, data_misaligned_bl);
@@ -1256,12 +1270,14 @@ public:
   void omap_rmkeys(
     const coll_t &cid,             ///< [in] Collection containing oid
     const ghobject_t &oid,  ///< [in] Object from which to remove the omap
-    const ceph::buffer::list &keys_bl ///< [in] Keys to clear
+    const ceph::buffer::list &keys_bl, ///< [in] Keys to clear
+    uint32_t hint = OMAP_HINT_NONE
     ) {
     Op* _op = _get_next_op();
     _op->op = OP_OMAP_RMKEYS;
     _op->cid = _get_coll_id(cid);
     _op->oid = _get_object_id(oid);
+    _op->hint = hint;
     data_misaligned_bl.append(keys_bl);
     data.ops = data.ops + 1;
   }

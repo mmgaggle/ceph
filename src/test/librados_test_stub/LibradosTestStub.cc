@@ -1360,6 +1360,11 @@ int cls_cxx_map_get_val(cls_method_context_t hctx, const string &key,
   return 0;
 }
 
+int cls_cxx_map_get_val_flags(cls_method_context_t hctx, const string &key,
+                              bufferlist *outbl, uint32_t op_flags) {
+  return cls_cxx_map_get_val(hctx, key, outbl);
+}
+
 int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
                          const string &filter_prefix, uint64_t max_to_get,
                          std::map<string, bufferlist> *vals, bool *more) {
@@ -1373,6 +1378,14 @@ int cls_cxx_map_get_vals(cls_method_context_t hctx, const string &start_obj,
   return vals->size();
 }
 
+int cls_cxx_map_get_vals_flags(cls_method_context_t hctx, const string &start_obj,
+                               const string &filter_prefix, uint64_t max_to_get,
+                               std::map<string, bufferlist> *vals, bool *more,
+                               uint32_t op_flags) {
+  return cls_cxx_map_get_vals(hctx, start_obj, filter_prefix, max_to_get,
+                              vals, more);
+}
+
 int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key) {
   std::set<std::string> keys;
   keys.insert(key);
@@ -1382,11 +1395,21 @@ int cls_cxx_map_remove_key(cls_method_context_t hctx, const string &key) {
   return ctx->io_ctx_impl->omap_rm_keys(ctx->oid, keys);
 }
 
+int cls_cxx_map_remove_key_flags(cls_method_context_t hctx, const string &key,
+                                 uint32_t op_flags) {
+  return cls_cxx_map_remove_key(hctx, key);
+}
+
 int cls_cxx_map_set_val(cls_method_context_t hctx, const string &key,
                         bufferlist *inbl) {
   std::map<std::string, bufferlist> m;
   m[key] = *inbl;
   return cls_cxx_map_set_vals(hctx, &m);
+}
+
+int cls_cxx_map_set_val_flags(cls_method_context_t hctx, const string &key,
+                              bufferlist *inbl, uint32_t op_flags) {
+  return cls_cxx_map_set_val(hctx, key, inbl);
 }
 
 int cls_cxx_map_set_vals(cls_method_context_t hctx,
@@ -1577,6 +1600,13 @@ uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
 }
 
 uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx) {
+  return 0;
+}
+
+int cls_get_config_uint64(cls_method_context_t hctx, const char *key, uint64_t *val) {
+  if (val) {
+    *val = 0;
+  }
   return 0;
 }
 

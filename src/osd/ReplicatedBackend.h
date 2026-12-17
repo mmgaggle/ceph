@@ -144,6 +144,15 @@ public:
   ) override {
     return store->omap_iterate(c_, oid, start_from, f);
   }
+  int omap_iterate_ex(
+    ObjectStore::CollectionHandle &c_,
+    const ghobject_t &oid,
+    const ObjectStore::omap_iter_seek_t &start_from,
+    const OmapIterFunction &f,
+    uint32_t flags
+  ) override {
+    return store->omap_iterate_ex(c_, oid, start_from, f, flags);
+  }
   int omap_get_values(
     ObjectStore::CollectionHandle &c_, ///< [in] collection
     const ghobject_t &oid, ///< [in] object
@@ -151,6 +160,15 @@ public:
     std::map<std::string, ceph::buffer::list> *out ///< [out] returned key/values
   ) override {
     return store->omap_get_values(c_, oid, keys, out);
+  }
+  int omap_get_values_ex(
+    ObjectStore::CollectionHandle &c_,
+    const ghobject_t &oid,
+    const std::set<std::string> &keys,
+    std::map<std::string, ceph::buffer::list> *out,
+    uint32_t flags
+  ) override {
+    return store->omap_get_values_ex(c_, oid, keys, out, flags);
   }
   int omap_get_header(
     ObjectStore::CollectionHandle &c_, ///< [in] Collection containing oid
@@ -343,6 +361,7 @@ public:
 			ceph::buffer::list omap_header,
 			const std::map<std::string, ceph::buffer::list, std::less<>> &attrs,
 			const std::map<std::string, ceph::buffer::list> &omap_entries,
+			const std::map<std::string, ceph::buffer::list> &ephemeral_omap_entries,
 			ObjectStore::Transaction *t);
   void submit_push_complete(const ObjectRecoveryInfo &recovery_info,
 			    ObjectStore::Transaction *t);

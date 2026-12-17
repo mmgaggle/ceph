@@ -515,6 +515,9 @@ int MemStore::omap_get(
   std::lock_guard lock{o->omap_mutex};
   *header = o->omap_header;
   *out = o->omap;
+  for (const auto& [k, v] : o->ephemeral_omap) {
+    (*out)[k] = v;
+  }
   return 0;
 }
 
@@ -542,16 +545,39 @@ int MemStore::omap_get_values(
   std::map<std::string, ceph::buffer::list> *out ///< [out] Returned keys and values
   )
 {
-  dout(10) << __func__ << " " << ch->cid << " " << oid << dendl;
+  return omap_get_values_ex(ch, oid, keys, out, OMAP_FLAG_ALL);
+}
+
+int MemStore::omap_get_values_ex(
+  CollectionHandle& ch,
+  const ghobject_t &oid,
+  const std::set<std::string> &keys,
+  std::map<std::string, ceph::buffer::list> *out,
+  uint32_t flags
+  )
+{
+  dout(10) << __func__ << " " << ch->cid << " " << oid << " flags=" << flags << dendl;
   Collection *c = static_cast<Collection*>(ch.get());
   ObjectRef o = c->get_object(oid);
   if (!o)
     return -ENOENT;
   std::lock_guard lock{o->omap_mutex};
+  const bool check_normal = (flags == OMAP_FLAG_ALL || flags == OMAP_FLAG_NORMAL_ONLY);
+  const bool check_ephemeral = (flags == OMAP_FLAG_ALL || flags == OMAP_FLAG_EPHEMERAL);
   for (auto p = keys.begin(); p != keys.end(); ++p) {
-    auto q = o->omap.find(*p);
-    if (q != o->omap.end())
-      out->insert(*q);
+    if (check_normal) {
+      auto q = o->omap.find(*p);
+      if (q != o->omap.end()) {
+        out->insert(*q);
+        continue;
+      }
+    }
+    if (check_ephemeral) {
+      auto q = o->ephemeral_omap.find(*p);
+      if (q != o->ephemeral_omap.end()) {
+        out->insert(*q);
+      }
+    }
   }
   return 0;
 }
@@ -570,8 +596,8 @@ int MemStore::omap_check_keys(
     return -ENOENT;
   std::lock_guard lock{o->omap_mutex};
   for (auto p = keys.begin(); p != keys.end(); ++p) {
-    auto q = o->omap.find(*p);
-    if (q != o->omap.end())
+    if (o->omap.find(*p) != o->omap.end() ||
+        o->ephemeral_omap.find(*p) != o->ephemeral_omap.end())
       out->insert(*p);
   }
   return 0;
@@ -583,6 +609,16 @@ int MemStore::omap_iterate(
   ObjectStore::omap_iter_seek_t start_from, ///< [in] where the iterator should point to at the beginning
   std::function<omap_iter_ret_t(std::string_view, std::string_view)> f)
 {
+  return omap_iterate_ex(ch, oid, start_from, std::move(f), OMAP_FLAG_ALL);
+}
+
+int MemStore::omap_iterate_ex(
+  CollectionHandle &ch,
+  const ghobject_t &oid,
+  ObjectStore::omap_iter_seek_t start_from,
+  std::function<omap_iter_ret_t(std::string_view, std::string_view)> f,
+  uint32_t flags)
+{
   Collection *c = static_cast<Collection*>(ch.get());
   ObjectRef o = c->get_object(oid);
   if (!o) {
@@ -593,28 +629,54 @@ int MemStore::omap_iterate(
   {
     std::shared_lock lock{o->omap_mutex};
 
-    // obtain seek the iterator
-    decltype(o->omap)::iterator it;
-    {
+    auto seek_map = [&](std::map<std::string, ceph::buffer::list>& m) {
       if (start_from.seek_type == omap_iter_seek_t::LOWER_BOUND) {
-        it = o->omap.lower_bound(start_from.seek_position);
+        return m.lower_bound(start_from.seek_position);
       } else {
-        it = o->omap.upper_bound(start_from.seek_position);
+        return m.upper_bound(start_from.seek_position);
       }
-    }
+    };
 
-    // iterate!
-    while (it != o->omap.end()) {
-      // potentially rectifying memcpy but who cares for memstore?
-      omap_iter_ret_t ret =
-        f(it->first, std::string_view{it->second.c_str(), it->second.length()});
-      if (ret == omap_iter_ret_t::STOP) {
-        more = true;
-        break;
-      } else if (ret == omap_iter_ret_t::NEXT) {
-        ++it;
-      } else {
-        ceph_abort();
+    if (flags == OMAP_FLAG_EPHEMERAL || flags == OMAP_FLAG_NORMAL_ONLY ||
+        o->ephemeral_omap.empty()) {
+      auto& m = (flags == OMAP_FLAG_EPHEMERAL) ? o->ephemeral_omap : o->omap;
+      auto it = seek_map(m);
+      while (it != m.end()) {
+        omap_iter_ret_t ret =
+          f(it->first, std::string_view{it->second.c_str(), it->second.length()});
+        if (ret == omap_iter_ret_t::STOP) {
+          more = true;
+          break;
+        } else if (ret == omap_iter_ret_t::NEXT) {
+          ++it;
+        } else {
+          ceph_abort();
+        }
+      }
+    } else {
+      auto it_n = seek_map(o->omap);
+      auto it_e = seek_map(o->ephemeral_omap);
+      while (it_n != o->omap.end() || it_e != o->ephemeral_omap.end()) {
+        bool use_e = false;
+        if (it_n == o->omap.end()) {
+          use_e = true;
+        } else if (it_e != o->ephemeral_omap.end() && it_e->first < it_n->first) {
+          use_e = true;
+        }
+        auto& chosen = use_e ? it_e : it_n;
+        omap_iter_ret_t ret =
+          f(chosen->first, std::string_view{chosen->second.c_str(), chosen->second.length()});
+        if (ret == omap_iter_ret_t::STOP) {
+          more = true;
+          break;
+        } else if (ret == omap_iter_ret_t::NEXT) {
+          if (!use_e && it_e != o->ephemeral_omap.end() && it_e->first == it_n->first) {
+            ++it_e;
+          }
+          ++chosen;
+        } else {
+          ceph_abort();
+        }
       }
     }
   }
@@ -905,7 +967,7 @@ void MemStore::_do_transaction(Transaction& t)
         ghobject_t oid = i.get_oid(op->oid);
         ceph::buffer::list aset_bl;
         i.decode_attrset_bl(&aset_bl);
-	r = _omap_setkeys(cid, oid, aset_bl);
+	r = _omap_setkeys(cid, oid, aset_bl, op->hint);
       }
       break;
     case Transaction::OP_OMAP_RMKEYS:
@@ -914,7 +976,7 @@ void MemStore::_do_transaction(Transaction& t)
         ghobject_t oid = i.get_oid(op->oid);
         ceph::buffer::list keys_bl;
         i.decode_keyset_bl(&keys_bl);
-	r = _omap_rmkeys(cid, oid, keys_bl);
+	r = _omap_rmkeys(cid, oid, keys_bl, op->hint);
       }
       break;
     case Transaction::OP_OMAP_RMKEYRANGE:
@@ -1185,6 +1247,7 @@ int MemStore::_clone(const coll_t& cid, const ghobject_t& oldoid,
 
   no->omap_header = oo->omap_header;
   no->omap = oo->omap;
+  no->ephemeral_omap = oo->ephemeral_omap;
   no->xattr = oo->xattr;
   return 0;
 }
@@ -1229,14 +1292,15 @@ int MemStore::_omap_clear(const coll_t& cid, const ghobject_t &oid)
     return -ENOENT;
   std::lock_guard lock{o->omap_mutex};
   o->omap.clear();
+  o->ephemeral_omap.clear();
   o->omap_header.clear();
   return 0;
 }
 
 int MemStore::_omap_setkeys(const coll_t& cid, const ghobject_t &oid,
-			    ceph::buffer::list& aset_bl)
+			    ceph::buffer::list& aset_bl, uint32_t hint)
 {
-  dout(10) << __func__ << " " << cid << " " << oid << dendl;
+  dout(10) << __func__ << " " << cid << " " << oid << " hint=" << hint << dendl;
   CollectionRef c = get_collection(cid);
   if (!c)
     return -ENOENT;
@@ -1245,21 +1309,22 @@ int MemStore::_omap_setkeys(const coll_t& cid, const ghobject_t &oid,
   if (!o)
     return -ENOENT;
   std::lock_guard lock{o->omap_mutex};
+  auto& target = (hint & Transaction::OMAP_HINT_EPHEMERAL) ? o->ephemeral_omap : o->omap;
   auto p = aset_bl.cbegin();
   __u32 num;
   decode(num, p);
   while (num--) {
     std::string key;
     decode(key, p);
-    decode(o->omap[key], p);
+    decode(target[key], p);
   }
   return 0;
 }
 
 int MemStore::_omap_rmkeys(const coll_t& cid, const ghobject_t &oid,
-			   ceph::buffer::list& keys_bl)
+			   ceph::buffer::list& keys_bl, uint32_t hint)
 {
-  dout(10) << __func__ << " " << cid << " " << oid << dendl;
+  dout(10) << __func__ << " " << cid << " " << oid << " hint=" << hint << dendl;
   CollectionRef c = get_collection(cid);
   if (!c)
     return -ENOENT;
@@ -1268,13 +1333,14 @@ int MemStore::_omap_rmkeys(const coll_t& cid, const ghobject_t &oid,
   if (!o)
     return -ENOENT;
   std::lock_guard lock{o->omap_mutex};
+  auto& target = (hint & Transaction::OMAP_HINT_EPHEMERAL) ? o->ephemeral_omap : o->omap;
   auto p = keys_bl.cbegin();
   __u32 num;
   decode(num, p);
   while (num--) {
     std::string key;
     decode(key, p);
-    o->omap.erase(key);
+    target.erase(key);
   }
   return 0;
 }
@@ -1295,6 +1361,9 @@ int MemStore::_omap_rmkeyrange(const coll_t& cid, const ghobject_t &oid,
   auto p = o->omap.lower_bound(first);
   auto e = o->omap.lower_bound(last);
   o->omap.erase(p, e);
+  auto ep = o->ephemeral_omap.lower_bound(first);
+  auto ee = o->ephemeral_omap.lower_bound(last);
+  o->ephemeral_omap.erase(ep, ee);
   return 0;
 }
 

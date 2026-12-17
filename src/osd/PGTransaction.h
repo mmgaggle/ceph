@@ -138,6 +138,18 @@ public:
     std::map<std::string, std::optional<ceph::buffer::list> > attr_updates;
 
     std::vector<std::pair<OmapUpdateType, ceph::buffer::list> > omap_updates;
+    /// Optional per-index OmapHint (ObjectStore::Transaction::OMAP_HINT_*) for omap_updates.
+    /// Kept separate so omap_updates retains its exact type for EC journal callers.
+    std::vector<std::pair<size_t, uint32_t>> omap_update_hints;
+
+    uint32_t get_omap_update_hint(size_t idx) const {
+      for (const auto& [i, h] : omap_update_hints) {
+        if (i == idx) {
+          return h;
+        }
+      }
+      return 0;
+    }
 
     std::optional<ceph::buffer::list> omap_header;
 
@@ -342,6 +354,7 @@ public:
     auto &op = get_object_op_for_modify(hoid);
     op.clear_omap = true;
     op.omap_updates.clear();
+    op.omap_update_hints.clear();
     op.omap_header = std::nullopt;
   }
   void truncate(
@@ -449,9 +462,13 @@ public:
   /// Omap updates
   void omap_setkeys(
     const hobject_t &hoid,         ///< [in] object to write
-    ceph::buffer::list &keys_bl            ///< [in] encoded map<string, ceph::buffer::list>
+    ceph::buffer::list &keys_bl,           ///< [in] encoded map<string, ceph::buffer::list>
+    uint32_t hint = 0              ///< [in] ObjectStore::Transaction::OmapHint bitmask
     ) {
     auto &op = get_object_op_for_modify(hoid);
+    if (hint != 0) {
+      op.omap_update_hints.emplace_back(op.omap_updates.size(), hint);
+    }
     op.omap_updates.emplace_back(
       std::make_pair(
 	OmapUpdateType::Insert,
@@ -459,18 +476,23 @@ public:
   }
   void omap_setkeys(
     const hobject_t &hoid,         ///< [in] object to write
-    std::map<std::string, ceph::buffer::list> &keys  ///< [in] omap keys, may be cleared
+    std::map<std::string, ceph::buffer::list> &keys, ///< [in] omap keys, may be cleared
+    uint32_t hint = 0              ///< [in] ObjectStore::Transaction::OmapHint bitmask
     ) {
     using ceph::encode;
     ceph::buffer::list bl;
     encode(keys, bl);
-    omap_setkeys(hoid, bl);
+    omap_setkeys(hoid, bl, hint);
   }
   void omap_rmkeys(
     const hobject_t &hoid,         ///< [in] object to write
-    ceph::buffer::list &keys_bl            ///< [in] encode set<string>
+    ceph::buffer::list &keys_bl,           ///< [in] encode set<string>
+    uint32_t hint = 0              ///< [in] ObjectStore::Transaction::OmapHint bitmask
     ) {
     auto &op = get_object_op_for_modify(hoid);
+    if (hint != 0) {
+      op.omap_update_hints.emplace_back(op.omap_updates.size(), hint);
+    }
     op.omap_updates.emplace_back(
       std::make_pair(
 	OmapUpdateType::Remove,
@@ -478,12 +500,13 @@ public:
   }
   void omap_rmkeys(
     const hobject_t &hoid,         ///< [in] object to write
-    std::set<std::string> &keys              ///< [in] omap keys, may be cleared
+    std::set<std::string> &keys,             ///< [in] omap keys, may be cleared
+    uint32_t hint = 0              ///< [in] ObjectStore::Transaction::OmapHint bitmask
     ) {
     using ceph::encode;
     ceph::buffer::list bl;
     encode(keys, bl);
-    omap_rmkeys(hoid, bl);
+    omap_rmkeys(hoid, bl, hint);
   }
   void omap_rmkeyrange(
     const hobject_t &hoid,         ///< [in] object to write

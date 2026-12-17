@@ -515,6 +515,9 @@ enum {
 									 * and handle them separately from normal ops,
 									 * apply scrub-specific behavior (e.g. bypassing clean cache)
 									 */
+	CEPH_OSD_OP_FLAG_OMAP_EPHEMERAL = 0x200, /* route OMAP key ops to ephemeral/lock CF */
+	CEPH_OSD_OP_FLAG_OMAP_SINGLE_DELETE = 0x400, /* hint RocksDB SingleDelete (written once since last delete) */
+	CEPH_OSD_OP_FLAG_OMAP_NORMAL_ONLY = 0x800, /* read/iterate normal OMAP CF only (skip ephemeral CF) */
 };
 
 #define EOLDSNAPC    85  /* ORDERSNAP flag set; writer has old snapc*/

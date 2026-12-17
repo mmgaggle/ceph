@@ -260,6 +260,9 @@ void MonCapGrant::expand_profile(const EntityName& name) const
     constraint = StringConstraint(StringConstraint::MATCH_TYPE_PREFIX,
                                   string("rgw/"));
     profile_grants.push_back(MonCapGrant("config-key get", "key", constraint));
+    // embedded TSO leadership & majority keepalives
+    profile_grants.push_back(MonCapGrant("tso", MON_CAP_R | MON_CAP_W));
+    profile_grants.push_back(MonCapGrant("tso keepalive"));
   }
   if (profile == "osd" || profile == "mds" || profile == "mon" ||
       profile == "mgr") {

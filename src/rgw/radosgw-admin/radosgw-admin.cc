@@ -97,6 +97,9 @@ extern "C" {
 #include "rgw_bucket_logging.h"
 #include "rgw_dedup_cluster.h"
 #include "rgw_dedup_filter.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "rgw_percolator_core.h"
+#endif
 #include "services/svc_sync_modules.h"
 #include "services/svc_cls.h"
 #include "services/svc_bilog_rados.h"
@@ -171,6 +174,8 @@ void usage()
   cout << "  dedup pause                      Pause dedup\n";
   cout << "  dedup resume                     Resume paused dedup\n";
   cout << "  dedup throttle                   Throttle dedup execution\n";
+  cout << "  percolator status                show RGW Percolator and TSO status\n";
+  cout << "  percolator ping                  run a 1PC Percolator + TSO health check\n";
   cout << "  subuser create                   create a new subuser\n" ;
   cout << "  subuser modify                   modify subuser\n";
   cout << "  subuser rm                       remove subuser\n";
@@ -707,6 +712,8 @@ static SimpleCmd::Commands all_cmds = {
   { "dedup throttle", OPT::DEDUP_THROTTLE },
   { "gc list", OPT::GC_LIST },
   { "gc process", OPT::GC_PROCESS },
+  { "percolator status", OPT::PERCOLATOR_STATUS },
+  { "percolator ping", OPT::PERCOLATOR_PING },
 #endif
   { "lc list", OPT::LC_LIST },
   { "lc get", OPT::LC_GET },
@@ -3443,6 +3450,7 @@ try
   // alternative defaults for radosgw-admin
   map<std::string,std::string> defaults = {
     { "rgw_thread_pool_size", "8" },
+    { "rgw_percolator_tso_embed", "false" },
   };
 
   auto cct = rgw_global_init(&defaults, args, CEPH_ENTITY_TYPE_CLIENT,
@@ -4495,6 +4503,8 @@ try
 			 OPT::OLH_GET,
 			 OPT::OLH_READLOG,
 			 OPT::DEDUP_STATS,
+			 OPT::PERCOLATOR_STATUS,
+			 OPT::PERCOLATOR_PING,
 			 OPT::DEDUP_ESTIMATE,
 			 OPT::DEDUP_ABORT,     // TBD - not READ-ONLY
 			 OPT::DEDUP_EXEC,   // TBD - not READ-ONLY
@@ -9532,6 +9542,47 @@ next:
   }
 
 #ifdef WITH_RADOSGW_RADOS
+  if (opt_cmd == OPT::PERCOLATOR_STATUS || opt_cmd == OPT::PERCOLATOR_PING) {
+    rgw::sal::RadosStore *store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+    if (!store) {
+      cerr << "ERROR: this command requires a RADOS backing store." << std::endl;
+      return EPERM;
+    }
+    std::shared_ptr<rgw::percolator::Core> core;
+    int ret = store->getRados()->get_percolator_core(dpp(), core);
+    if (ret < 0 || !core) {
+      cerr << "ERROR: failed to initialize RGW Percolator core: "
+           << cpp_strerror(-ret) << std::endl;
+      return -ret;
+    }
+    if (opt_cmd == OPT::PERCOLATOR_STATUS) {
+      core->dump_status(formatter.get());
+      formatter->flush(cout);
+      return 0;
+    }
+    uint64_t start_ts = 0, commit_ts = 0;
+    ret = core->ping(start_ts, commit_ts);
+    if (ret < 0) {
+      cerr << "ERROR: Percolator ping failed: " << cpp_strerror(-ret) << std::endl;
+      return -ret;
+    }
+    formatter->open_object_section("percolator_ping");
+    formatter->dump_bool("ok", true);
+    formatter->dump_string("pool", core->pool());
+    formatter->dump_string("tso_domain", core->config().tso_domain);
+    formatter->dump_bool("tso_admin_fallback_active", core->used_admin_fallback());
+    formatter->dump_unsigned("start_ts", start_ts);
+    formatter->dump_unsigned("commit_ts", commit_ts);
+    auto cst = core->tso_client().stats();
+    formatter->dump_unsigned("local_allocs", cst.local_allocs);
+    formatter->dump_unsigned("remote_rpcs", cst.remote_rpcs);
+    formatter->dump_unsigned("last_epoch", cst.last_epoch);
+    formatter->dump_string("leader_addr", cst.leader_addr);
+    formatter->close_section();
+    formatter->flush(cout);
+    return 0;
+  }
+
   if (opt_cmd == OPT::DEDUP_STATS    ||
       opt_cmd == OPT::DEDUP_ESTIMATE ||
       opt_cmd == OPT::DEDUP_ABORT    ||

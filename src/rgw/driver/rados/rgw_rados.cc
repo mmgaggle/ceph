@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_core.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -1233,6 +1234,23 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  {
+    std::lock_guard lk(percolator_core_mutex);
+    if (percolator_core) {
+      percolator_core->stop();
+      percolator_core.reset();
+    }
+  }
+}
+
+RGWRados::~RGWRados()
+{
+  std::lock_guard lk(percolator_core_mutex);
+  if (percolator_core) {
+    percolator_core->stop();
+    percolator_core.reset();
+  }
 }
 
 /** 
@@ -1386,6 +1404,15 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  if (cct->_conf.get_val<bool>("rgw_percolator_tso_embed")) {
+    std::shared_ptr<rgw::percolator::Core> perc;
+    int pr = get_percolator_core(dpp, perc);
+    if (pr < 0) {
+      ldpp_dout(dpp, 1) << "WARNING: failed to initialize RGW Percolator core "
+                        << "with embedded TSO at startup ret=" << pr << dendl;
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -12814,6 +12841,91 @@ uint64_t RGWRados::next_bucket_id()
 librados::Rados* RGWRados::get_rados_handle()
 {
   return &rados;
+}
+
+int RGWRados::get_percolator_core(
+    const DoutPrefixProvider* dpp,
+    std::shared_ptr<rgw::percolator::Core>& out_core)
+{
+  out_core.reset();
+  if (!cct) {
+    return -EINVAL;
+  }
+
+  rgw::percolator::CoreConfig cfg;
+  std::string pool_name = cct->_conf.get_val<std::string>("rgw_percolator_pool");
+  rgw_pool target_pool;
+  if (!pool_name.empty()) {
+    target_pool = rgw_pool(pool_name);
+  } else if (svc.zone) {
+    target_pool = svc.zone->get_zone_params().control_pool;
+    pool_name = target_pool.name;
+  }
+  if (pool_name.empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: no rgw_percolator_pool or zone control_pool configured"
+                      << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+  cfg.pool = pool_name;
+  cfg.tso_domain = cct->_conf.get_val<std::string>("rgw_percolator_tso_domain");
+  if (cfg.tso_domain.empty()) {
+    cfg.tso_domain = "default";
+  }
+  const std::string transport =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_transport");
+  cfg.tso_transport = (transport == "tcp")
+      ? rados::tso::Transport::TCP
+      : rados::tso::Transport::UDP;
+  cfg.lock_ttl_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_lock_ttl_ms");
+  cfg.tso_failover_timeout_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_failover_timeout_ms");
+  cfg.tso_embed =
+      cct->_conf.get_val<bool>("rgw_percolator_tso_embed");
+  cfg.tso_bind_addr =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_bind_addr");
+  cfg.tso_advertise_addr =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_advertise_addr");
+  cfg.tso_eligible =
+      cct->_conf.get_val<bool>("rgw_percolator_tso_eligible");
+  cfg.tso_max_standbys = static_cast<uint32_t>(
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_max_standbys"));
+  cfg.tso_udp_threads = static_cast<uint32_t>(
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_udp_threads"));
+  cfg.tso_admin_fallback =
+      cct->_conf.get_val<bool>("rgw_percolator_tso_admin_fallback");
+
+  {
+    std::lock_guard lk(percolator_core_mutex);
+    if (percolator_core && percolator_core->config() == cfg) {
+      out_core = percolator_core;
+      return 0;
+    }
+  }
+
+  librados::IoCtx ioctx;
+  int r = open_pool_ctx(dpp, target_pool, ioctx, true, false);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator pool "
+                      << pool_name << " ret=" << r << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  std::lock_guard lk(percolator_core_mutex);
+  if (!percolator_core || percolator_core->config() != cfg) {
+    if (percolator_core) {
+      percolator_core->stop();
+      percolator_core.reset();
+    }
+    auto core = std::make_shared<rgw::percolator::Core>(cct, &rados, cfg);
+    int sr = core->start();
+    if (sr < 0) {
+      return rgw::percolator::map_backend_error(sr);
+    }
+    percolator_core = std::move(core);
+  }
+  out_core = percolator_core;
+  return 0;
 }
 
 int RGWRados::delete_tail_obj_aio(const DoutPrefixProvider *dpp,
